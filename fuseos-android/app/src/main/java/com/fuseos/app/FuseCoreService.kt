@@ -128,6 +128,8 @@ class FuseCoreService : Service() {
     private var cid: ByteArray? = null
     private var bleCrypto: TransportCryptoState? = null
     private var udpCrypto: TransportCryptoState? = null
+    private var tcpDataCrypto: TransportCryptoState? = null
+    private var tcpVideoCrypto: TransportCryptoState? = null
     @Volatile private var wfdActive = false
     @Volatile private var activeWfdPeer: InetSocketAddress? = null
     @Volatile private var authenticated = false
@@ -141,14 +143,10 @@ class FuseCoreService : Service() {
     )
     private var fecBlockSeq = 0L
     private var lastFrameCount = 0
-    private var bulkAckBytes = 0
-    private var bulkAckCount = 0
-    private var mediaAckCounter = 0
 
     private val qLock = Any()
     private val qReflex = ArrayDeque<ByteArray>()
     private val qCtrl = ArrayDeque<ByteArray>()
-    private val qMedia = ArrayDeque<ByteArray>()
     private val qBulk = ArrayDeque<ByteArray>()
     private val qSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
 
@@ -164,7 +162,9 @@ class FuseCoreService : Service() {
         val assembling: ConcurrentHashMap<Int, ChunkAssembly> = ConcurrentHashMap(),
         var raf: RandomAccessFile? = null,
         var chunksSinceBits: Int = 0,
-        var lastBitsMs: Long = System.currentTimeMillis()
+        var lastBitsMs: Long = System.currentTimeMillis(),
+        val startMs: Long = System.currentTimeMillis(),
+        val totalBytes: Long = lengths.sumOf { it.toLong() }
     )
     private val incomingFiles = ConcurrentHashMap<String, IncomingDeltaFile>()
 
@@ -181,6 +181,8 @@ class FuseCoreService : Service() {
     private lateinit var bleServer: FuseBleServer
     private lateinit var wfdEngine: FuseWfdEngine
     private lateinit var udpTransport: FuseUdpTransport
+    private lateinit var tcpDataServer: FuseTcpServer
+    private lateinit var tcpVideoServer: FuseTcpServer
 
     private var beaconJob: Job? = null
     private var schedulerJob: Job? = null
@@ -203,6 +205,29 @@ class FuseCoreService : Service() {
                 if (inner.isNotEmpty()) handleLane(inner[0].toInt() and 0xFF, inner.copyOfRange(1, inner.size))
             }
         }
+        tcpDataServer = FuseTcpServer(
+            scope = scope,
+            name = "data",
+            getCrypto = { tcpDataCrypto },
+            onOpenedFrame = { frame, _ -> handleTcpDataFrame(frame) },
+            onAuthenticated = { remote ->
+                onWfdPathLive(remote)
+                FuseRuntime._state.update {
+                    it.copy(statusText = "WFD TCP Data+Video ready (${remote.address.hostAddress})")
+                }
+            }
+        )
+        tcpVideoServer = FuseTcpServer(
+            scope = scope,
+            name = "video",
+            getCrypto = { tcpVideoCrypto },
+            onOpenedFrame = { frame, _ ->
+                if (frame.lane == FuseProtocol.LANE_MEDIA_TCP && frame.payload.size > 1) {
+                    val flags = frame.payload[0].toInt() and 0xFF
+                    videoDecoder.feedFullAccessUnit(flags, frame.payload.copyOfRange(1, frame.payload.size))
+                }
+            }
+        )
         wfdEngine = FuseWfdEngine(this, scope).also { it.warmUp() }
         bleServer = FuseBleServer(
             context = this,
@@ -218,7 +243,7 @@ class FuseCoreService : Service() {
                     FuseRuntime._state.update {
                         it.copy(
                             bleLive = false,
-                            linkMode = if (wfdActive) "WFD Live" else "Beacon",
+                            linkMode = if (wfdActive) "WFD TCP" else "Beacon",
                             statusText = if (wfdActive) "WFD live (BLE asleep)" else "Advertising invisible BLE…"
                         )
                     }
@@ -242,7 +267,7 @@ class FuseCoreService : Service() {
             return START_NOT_STICKY
         }
         prefs.edit().putBoolean("tile_active", true).apply()
-        startFgNotification("Pure BLE + concurrent WFD ready")
+        startFgNotification("Pure BLE + direct TCP/UDP WFD ready")
         acquireLocks()
         startRadios()
         return START_STICKY
@@ -279,6 +304,8 @@ class FuseCoreService : Service() {
         val tag = psk?.let { FuseCrypto.bleEpochTag(it) } ?: FuseProtocol.UNPAIRED_TAG
         bleServer.start(tag)
         udpTransport.start(FuseProtocol.UDP_DATA_PORT)
+        tcpDataServer.start(FuseProtocol.TCP_DATA_PORT)
+        tcpVideoServer.start(FuseProtocol.TCP_VIDEO_PORT)
         schedulerJob?.cancel(); schedulerJob = scope.launch { runScheduler() }
         telemetryJob?.cancel(); telemetryJob = scope.launch { runTelemetryLoop() }
         beaconJob?.cancel(); beaconJob = scope.launch {
@@ -300,19 +327,19 @@ class FuseCoreService : Service() {
     }
 
     private fun onWfdPathLive(addr: InetSocketAddress) {
-        if (wfdActive && activeWfdPeer == addr) return
+        if (wfdActive && activeWfdPeer?.address == addr.address) return
         wfdActive = true
         activeWfdPeer = addr
         wfdPathJob?.cancel()
         wfdPathJob = null
         bleServer.pauseAdvertisingForPta()
         qSignal.trySend(Unit)
-        startFgNotification("Wi-Fi Direct UDP+FEC live (${addr.address.hostAddress})")
+        startFgNotification("Direct WFD TCP+UDP live (${addr.address.hostAddress})")
         FuseRuntime._state.update {
             it.copy(
                 wfdLive = true,
-                linkMode = "WFD Live",
-                statusText = "Concurrent WFD live (normal Wi-Fi untouched)",
+                linkMode = "WFD TCP",
+                statusText = "Direct WFD TCP+UDP live (normal Wi-Fi untouched)",
                 telemetry = it.telemetry.copy(activePath = "WFD ${addr.address.hostAddress}", ptaBlePaused = true)
             )
         }
@@ -371,6 +398,8 @@ class FuseCoreService : Service() {
                 sesKey = sk; cid = cidBytes
                 bleCrypto = TransportCryptoState(sk, cidBytes, FuseProtocol.TRANSPORT_BLE)
                 udpCrypto = TransportCryptoState(sk, cidBytes, FuseProtocol.TRANSPORT_UDP_WFD)
+                tcpDataCrypto = TransportCryptoState(sk, cidBytes, FuseProtocol.TRANSPORT_TCP_DATA)
+                tcpVideoCrypto = TransportCryptoState(sk, cidBytes, FuseProtocol.TRANSPORT_TCP_VIDEO)
                 authenticated = true
                 qSignal.trySend(Unit)
 
@@ -382,6 +411,8 @@ class FuseCoreService : Service() {
                         .put("pub", aPub)
                         .put("nonce", aNonceB64)
                         .put("udpPort", udpTransport.boundPort)
+                        .put("tcpDataPort", tcpDataServer.boundPort)
+                        .put("tcpVideoPort", tcpVideoServer.boundPort)
                         .put("tag", FuseCrypto.b64uEnc(aTag))
                     bleServer.sendPayload(FuseProtocol.BLE_KIND_HANDSHAKE, ack.toString().toByteArray(Charsets.UTF_8))
                 }
@@ -414,9 +445,18 @@ class FuseCoreService : Service() {
         prefs.edit().remove("psk").remove("remote_name").apply()
         psk = null; pairedName = ""; authenticated = false
         sesKey = null; cid = null; bleCrypto = null; udpCrypto = null
+        tcpDataCrypto = null; tcpVideoCrypto = null
         closeWfd()
         bleServer.resumeAdvertising(FuseProtocol.UNPAIRED_TAG)
         FuseRuntime._state.update { it.copy(pairedName = "", pendingPairName = "", pendingPairSas = "", linkMode = "Pair Ready", statusText = "Unpaired.") }
+    }
+
+    private fun handleTcpDataFrame(frame: OpenedFrame) {
+        when (frame.lane) {
+            FuseProtocol.LANE_CTRL -> runCatching { JSONObject(String(frame.payload, Charsets.UTF_8)) }.getOrNull()?.let { handleCtrl(it) }
+            FuseProtocol.LANE_BULK_TCP -> handleTcpBulkChunk(frame.payload)
+            else -> handleLane(frame.lane, frame.payload)
+        }
     }
 
     private fun handleUdpFrame(frame: OpenedFrame, sender: InetSocketAddress) {
@@ -428,24 +468,7 @@ class FuseCoreService : Service() {
             ledbat.onRttSample((localRxMs - echoTxMs).coerceAtLeast(1).toDouble())
             return
         }
-        if (frame.lane == FuseProtocol.LANE_BULK) {
-            bulkAckBytes += frame.payload.size
-            bulkAckCount++
-            val flushAck = bulkAckCount >= 8 ||
-                (frame.payload.size >= FuseFec.SHARD_HEADER_LEN &&
-                    (frame.payload[6].toInt() and 0xFF) >= (frame.payload[4].toInt() and 0xFF) - 1)
-            if (flushAck) {
-                udpTransport.sendTo(sender, FuseProtocol.LANE_ACK, FuseUdpTransport.buildAckPayload(frame.txMs, localRxMs, bulkAckBytes))
-                bulkAckBytes = 0
-                bulkAckCount = 0
-            }
-            udpTransport.fecReceiver.feed(frame.payload)
-            return
-        }
-        if (frame.lane == FuseProtocol.LANE_MEDIA) {
-            if ((++mediaAckCounter and 0x0F) == 0) {
-                udpTransport.sendTo(sender, FuseProtocol.LANE_ACK, FuseUdpTransport.buildAckPayload(frame.txMs, localRxMs, frame.payload.size))
-            }
+        if (frame.lane == FuseProtocol.LANE_MEDIA || frame.lane == FuseProtocol.LANE_BULK) {
             udpTransport.fecReceiver.feed(frame.payload)
             return
         }
@@ -457,11 +480,13 @@ class FuseCoreService : Service() {
             FuseProtocol.LANE_CTRL -> runCatching { JSONObject(String(payload, Charsets.UTF_8)) }.getOrNull()?.let { handleCtrl(it) }
             FuseProtocol.LANE_MEDIA -> videoDecoder.feedLane2Packet(payload)
             FuseProtocol.LANE_BULK -> handleBulkChunk(payload)
+            FuseProtocol.LANE_BULK_TCP -> handleTcpBulkChunk(payload)
         }
     }
 
     private fun handleCtrl(obj: JSONObject) {
         when (obj.optString("kind")) {
+            "tcp:hello" -> Unit
             "clip" -> {
                 val text = obj.optString("text", "")
                 if (text.isNotEmpty()) {
@@ -492,6 +517,8 @@ class FuseCoreService : Service() {
                                 .put("ownerIp", ownerIp)
                                 .put("ip", localIp)
                                 .put("udpPort", udpTransport.boundPort)
+                                .put("tcpDataPort", tcpDataServer.boundPort)
+                                .put("tcpVideoPort", tcpVideoServer.boundPort)
                         )
                         wfdPathJob?.cancel()
                         wfdPathJob = scope.launch {
@@ -535,6 +562,8 @@ class FuseCoreService : Service() {
                                 .put("pass", grp.passphrase)
                                 .put("freqMhz", grp.freqMhz)
                                 .put("udpPort", udpTransport.boundPort)
+                                .put("tcpDataPort", tcpDataServer.boundPort)
+                                .put("tcpVideoPort", tcpVideoServer.boundPort)
                         )
                     },
                     onError = { err ->
@@ -554,18 +583,15 @@ class FuseCoreService : Service() {
             "file:nack" -> {
                 val id = obj.optString("id")
                 val idx = obj.optInt("idx", -1)
-                if (idx >= 0) {
-                    pendingOffers[id]?.let { offer ->
-                        if (idx in offer.lengths.indices) ledbat.onLoss(offer.lengths[idx])
-                    }
-                    enqueueBulkChunks(id, listOf(idx))
-                }
+                if (idx >= 0) enqueueBulkChunks(id, listOf(idx))
             }
             "file:verified" -> {
                 val id = obj.optString("id")
                 pendingOffers.remove(id)?.txFile?.delete()
                 val ok = obj.optBoolean("verified")
-                FuseRuntime._state.update { it.copy(lastTransfer = if (ok) "Merkle verified & delivered" else "Leaf mismatch") }
+                val dt = obj.optDouble("mbps", 0.0)
+                val suffix = if (dt > 0.0) " (${"%.2f".format(dt)} MB/s)" else ""
+                FuseRuntime._state.update { it.copy(lastTransfer = if (ok) "Merkle verified & delivered$suffix" else "Leaf mismatch") }
             }
         }
     }
@@ -635,6 +661,19 @@ class FuseCoreService : Service() {
         enqueueCtrl(JSONObject().put("kind", "file:need").put("id", id).put("indices", missing))
     }
 
+    /** Fast direct TCP bulk receiver: 1 whole FastCDC chunk per frame, zero fragmentation. */
+    private fun handleTcpBulkChunk(p: ByteArray) {
+        if (p.size < 6) return
+        val idLen = p[0].toInt() and 0xFF
+        if (idLen == 0 || p.size < 1 + idLen + 4) return
+        val id = String(p, 1, idLen, Charsets.UTF_8)
+        val chunkIdx = ByteBuffer.wrap(p, 1 + idLen, 4).order(ByteOrder.BIG_ENDIAN).int
+        val chunkBytes = p.copyOfRange(1 + idLen + 4, p.size)
+        val rec = incomingFiles[id] ?: return
+        if (chunkIdx !in rec.leaves.indices || chunkBytes.size != rec.lengths[chunkIdx]) return
+        commitVerifiedChunk(rec, id, chunkIdx, chunkBytes)
+    }
+
     private fun handleBulkChunk(p: ByteArray) {
         if (p.size < 18) return
         val idLen = p[0].toInt() and 0xFF
@@ -668,7 +707,11 @@ class FuseCoreService : Service() {
             } else null
         } ?: return
 
-        if (!FuseCrypto.constantTimeEq(FuseMerkle.hashLeaf(assembledChunk), rec.leaves[chunkIdx])) {
+        commitVerifiedChunk(rec, id, chunkIdx, assembledChunk)
+    }
+
+    private fun commitVerifiedChunk(rec: IncomingDeltaFile, id: String, chunkIdx: Int, chunkBytes: ByteArray) {
+        if (!FuseCrypto.constantTimeEq(FuseMerkle.hashLeaf(chunkBytes), rec.leaves[chunkIdx])) {
             enqueueCtrl(JSONObject().put("kind", "file:nack").put("id", id).put("idx", chunkIdx))
             return
         }
@@ -679,7 +722,7 @@ class FuseCoreService : Service() {
                 if (rec.received.get(chunkIdx)) return@synchronized
                 val raf = rec.raf ?: RandomAccessFile(rec.file, "rw").also { rec.raf = it }
                 raf.seek(rec.offsets[chunkIdx])
-                raf.write(assembledChunk)
+                raf.write(chunkBytes)
                 rec.received.set(chunkIdx)
                 rec.chunksSinceBits++
                 val now = System.currentTimeMillis()
@@ -694,11 +737,16 @@ class FuseCoreService : Service() {
                 }
             }
             if (completed) {
+                val secs = maxOf(0.001, (System.currentTimeMillis() - rec.startMs) / 1000.0)
+                val mb = rec.totalBytes / (1024.0 * 1024.0)
+                val mbps = mb / secs
                 scope.launch {
                     val exported = exportAtomically(rec)
                     File(tmpDir, "$key.bits").delete()
-                    enqueueCtrl(JSONObject().put("kind", "file:verified").put("id", id).put("verified", exported))
-                    FuseRuntime._state.update { it.copy(lastTransfer = if (exported) "Saved ${rec.name} (Merkle OK)" else "Export failed") }
+                    enqueueCtrl(JSONObject().put("kind", "file:verified").put("id", id).put("verified", exported).put("mbps", mbps))
+                    FuseRuntime._state.update {
+                        it.copy(lastTransfer = if (exported) "Saved ${rec.name} (${"%.2f".format(mb)} MB @ ${"%.2f".format(mbps)} MB/s)" else "Export failed")
+                    }
                 }
             }
         }
@@ -729,9 +777,8 @@ class FuseCoreService : Service() {
         wfdPathJob = null
         wfdActive = false
         activeWfdPeer = null
-        bulkAckBytes = 0
-        bulkAckCount = 0
-        mediaAckCounter = 0
+        tcpDataServer.disconnectClient()
+        tcpVideoServer.disconnectClient()
         ledbat.resetFlight()
         udpTransport.resetPeer()
         wfdEngine.teardown()
@@ -751,7 +798,6 @@ class FuseCoreService : Service() {
             when (lane) {
                 FuseProtocol.LANE_REFLEX -> qReflex.addLast(bytes)
                 FuseProtocol.LANE_CTRL -> qCtrl.addLast(bytes)
-                FuseProtocol.LANE_MEDIA -> qMedia.addLast(bytes)
                 else -> qBulk.addLast(bytes)
             }
         }
@@ -762,69 +808,34 @@ class FuseCoreService : Service() {
 
     private suspend fun runScheduler() {
         while (true) {
-            if (!authenticated && !wfdActive) {
+            if (!authenticated && !wfdActive && !tcpDataServer.isAuthenticated) {
                 qSignal.receive()
                 continue
             }
-            var bulkBatch: List<ByteArray>? = null
             val next: Pair<Int, ByteArray>? = synchronized(qLock) {
                 when {
                     qReflex.isNotEmpty() -> FuseProtocol.LANE_REFLEX to qReflex.removeFirst()
                     qCtrl.isNotEmpty() -> FuseProtocol.LANE_CTRL to qCtrl.removeFirst()
-                    qMedia.isNotEmpty() -> FuseProtocol.LANE_MEDIA to qMedia.removeFirst()
-                    qBulk.isNotEmpty() -> {
-                        if (wfdActive) {
-                            val maxItems = minOf(BULK_FEC_BATCH, maxOf(1, ledbat.currentCwndBytes() / 1400))
-                            val list = ArrayList<ByteArray>(maxItems)
-                            while (list.size < maxItems && qBulk.isNotEmpty()) {
-                                list.add(byteArrayOf(FuseProtocol.LANE_BULK.toByte()) + qBulk.removeFirst())
-                            }
-                            bulkBatch = list
-                            null
-                        } else {
-                            FuseProtocol.LANE_BULK to qBulk.removeFirst()
-                        }
-                    }
+                    qBulk.isNotEmpty() -> FuseProtocol.LANE_BULK to qBulk.removeFirst()
                     else -> null
                 }
             }
-            if (next == null && bulkBatch == null) { qSignal.receive(); continue }
+            if (next == null) { qSignal.receive(); continue }
 
-            val batch = bulkBatch
-            if (batch != null) {
-                ledbat.decayStaleInFlight()
-                val estBytes = batch.sumOf { it.size }
-                if (!ledbat.canSend(estBytes)) {
-                    synchronized(qLock) {
-                        for (i in batch.size - 1 downTo 0) {
-                            qBulk.addFirst(batch[i].copyOfRange(1, batch[i].size))
-                        }
-                    }
-                    delay(2)
-                    continue
+            val (lane, plain) = next
+            when (lane) {
+                FuseProtocol.LANE_REFLEX -> {
+                    if (wfdActive) udpTransport.sendRaw(lane, plain, dupCount = 2)
+                    else bleCrypto?.seal(lane, plain)?.let { bleServer.sendPayload(FuseProtocol.BLE_KIND_FRAME, it) }
                 }
-                val sent = udpTransport.sendFecBlock(
-                    ++fecBlockSeq,
-                    FuseProtocol.LANE_BULK,
-                    batch,
-                    ledbat.recommendedParity(batch.size)
-                )
-                ledbat.onSend(sent)
-                continue
-            }
-
-            val (lane, plain) = next!!
-            if (wfdActive) {
-                when (lane) {
-                    FuseProtocol.LANE_REFLEX -> udpTransport.sendRaw(lane, plain, dupCount = 2)
-                    FuseProtocol.LANE_MEDIA -> {
-                        val inner = byteArrayOf(lane.toByte()) + plain
-                        udpTransport.sendFecBlock(++fecBlockSeq, lane, listOf(inner), ledbat.recommendedParity(1))
-                    }
-                    else -> udpTransport.sendRaw(lane, plain)
+                FuseProtocol.LANE_CTRL -> {
+                    if (tcpDataServer.isAuthenticated) tcpDataServer.send(lane, plain)
+                    else if (wfdActive) udpTransport.sendRaw(lane, plain, dupCount = 2)
+                    else bleCrypto?.seal(lane, plain)?.let { bleServer.sendPayload(FuseProtocol.BLE_KIND_FRAME, it) }
                 }
-            } else {
-                bleCrypto?.seal(lane, plain)?.let { bleServer.sendPayload(FuseProtocol.BLE_KIND_FRAME, it) }
+                else -> {
+                    bleCrypto?.seal(lane, plain)?.let { bleServer.sendPayload(FuseProtocol.BLE_KIND_FRAME, it) }
+                }
             }
         }
     }
@@ -836,17 +847,23 @@ class FuseCoreService : Service() {
             val fps = now - lastFrameCount; lastFrameCount = now
             val rxPkts = videoDecoder.rxPackets.get()
             val w = videoDecoder.videoWidth; val h = videoDecoder.videoHeight
+            val pathLabel = when {
+                tcpVideoServer.isAuthenticated -> "TCP-VID(rx:$rxPkts)"
+                tcpDataServer.isAuthenticated -> "TCP-DATA"
+                wfdActive -> "WFD-UDP"
+                else -> FuseRuntime.state.value.telemetry.activePath
+            }
             FuseRuntime._state.update {
                 it.copy(
                     videoAspect = if (h > 0) w.toFloat() / h.toFloat() else 16f / 9f,
                     statusText = if (it.wfdLive && fps == 0 && rxPkts > 0 && videoDecoder.lastError.isNotEmpty()) videoDecoder.lastError else it.statusText,
                     telemetry = it.telemetry.copy(
                         fps = fps,
-                        activePath = if (it.wfdLive) "WFD(rx:$rxPkts)" else it.telemetry.activePath,
+                        activePath = pathLabel,
                         queuingDelayMs = ledbat.lastQueuingDelayMs,
                         cwndKb = ledbat.currentCwndBytes() / 1024,
                         lossPct = ledbat.lossEwma * 100.0,
-                        fecParity = ledbat.recommendedParity(16),
+                        fecParity = 0,
                         fecRecovered = udpTransport.fecReceiver.totalShardsRecovered
                     )
                 )
@@ -891,6 +908,7 @@ class FuseCoreService : Service() {
 
     fun releaseWfd() {
         val stopBytes = JSONObject().put("kind", "wfd:stop").toString().toByteArray(Charsets.UTF_8)
+        if (tcpDataServer.isAuthenticated) tcpDataServer.send(FuseProtocol.LANE_CTRL, stopBytes)
         if (wfdActive) udpTransport.sendRaw(FuseProtocol.LANE_CTRL, stopBytes, dupCount = 2)
         scope.launch {
             bleCrypto?.seal(FuseProtocol.LANE_CTRL, stopBytes)?.let { bleServer.sendPayload(FuseProtocol.BLE_KIND_FRAME, it) }
@@ -954,7 +972,12 @@ class FuseCoreService : Service() {
         val offer = pendingOffers[id] ?: return
         scope.launch {
             if (!offer.txFile.exists()) return@launch
-            FuseRuntime._state.update { it.copy(lastTransfer = "FastCDC beaming ${indices.size}/${offer.offsets.size} chunks…") }
+            val startMs = System.currentTimeMillis()
+            var sentBytes = 0L
+            val useTcp = tcpDataServer.isAuthenticated
+            FuseRuntime._state.update {
+                it.copy(lastTransfer = "${if (useTcp) "TCP" else "BLE"} beaming ${indices.size}/${offer.offsets.size} chunks…")
+            }
             RandomAccessFile(offer.txFile, "r").use { raf ->
                 for (chunkIdx in indices) {
                     if (chunkIdx !in offer.offsets.indices) continue
@@ -962,25 +985,45 @@ class FuseCoreService : Service() {
                     val data = ByteArray(totalLen)
                     raf.seek(offer.offsets[chunkIdx])
                     raf.readFully(data)
-                    val fragCount = maxOf(1, (totalLen + BULK_FRAG_MAX - 1) / BULK_FRAG_MAX)
-                    for (fragIdx in 0 until fragCount) {
-                        while (synchronized(qLock) { qBulk.size > 160 }) delay(2)
-                        val fragOff = fragIdx * BULK_FRAG_MAX
-                        val fragLen = minOf(BULK_FRAG_MAX, totalLen - fragOff)
-                        val pkt = ByteBuffer.allocate(1 + offer.idBytes.size + 16 + fragLen)
+                    sentBytes += totalLen
+                    if (useTcp) {
+                        val pkt = ByteBuffer.allocate(1 + offer.idBytes.size + 4 + totalLen)
                             .order(ByteOrder.BIG_ENDIAN)
                             .put(offer.idBytes.size.toByte())
                             .put(offer.idBytes)
                             .putInt(chunkIdx)
-                            .putShort(fragIdx.toShort())
-                            .putShort(fragCount.toShort())
-                            .putInt(totalLen)
-                            .putInt(fragOff)
-                            .put(data, fragOff, fragLen)
+                            .put(data)
                             .array()
-                        enqueue(FuseProtocol.LANE_BULK, pkt)
+                        if (!tcpDataServer.send(FuseProtocol.LANE_BULK_TCP, pkt)) {
+                            FuseRuntime._state.update { it.copy(lastTransfer = "TCP send interrupted") }
+                            return@launch
+                        }
+                    } else {
+                        val fragCount = maxOf(1, (totalLen + BULK_FRAG_MAX - 1) / BULK_FRAG_MAX)
+                        for (fragIdx in 0 until fragCount) {
+                            while (synchronized(qLock) { qBulk.size > 160 }) delay(2)
+                            val fragOff = fragIdx * BULK_FRAG_MAX
+                            val fragLen = minOf(BULK_FRAG_MAX, totalLen - fragOff)
+                            val pkt = ByteBuffer.allocate(1 + offer.idBytes.size + 16 + fragLen)
+                                .order(ByteOrder.BIG_ENDIAN)
+                                .put(offer.idBytes.size.toByte())
+                                .put(offer.idBytes)
+                                .putInt(chunkIdx)
+                                .putShort(fragIdx.toShort())
+                                .putShort(fragCount.toShort())
+                                .putInt(totalLen)
+                                .putInt(fragOff)
+                                .put(data, fragOff, fragLen)
+                                .array()
+                            enqueue(FuseProtocol.LANE_BULK, pkt)
+                        }
                     }
                 }
+            }
+            val secs = maxOf(0.001, (System.currentTimeMillis() - startMs) / 1000.0)
+            val mb = sentBytes / (1024.0 * 1024.0)
+            FuseRuntime._state.update {
+                it.copy(lastTransfer = "Sent ${"%.2f".format(mb)} MB @ ${"%.2f".format(mb / secs)} MB/s")
             }
         }
     }
@@ -989,6 +1032,8 @@ class FuseCoreService : Service() {
         beaconJob?.cancel(); schedulerJob?.cancel(); telemetryJob?.cancel()
         closeWfd()
         closeIncomingFiles()
+        tcpDataServer.stop()
+        tcpVideoServer.stop()
         videoDecoder.dispose()
         udpTransport.stop()
         bleServer.stop()
