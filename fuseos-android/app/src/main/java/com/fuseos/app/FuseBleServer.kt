@@ -34,7 +34,7 @@ class FuseBleServer(
     private var txChar: BluetoothGattCharacteristic? = null
     private var subscribedDevice: BluetoothDevice? = null
     private var negotiatedMtu = 23
-    private val reassembler = BleReassembler()
+    private var reassembler = BleReassembler()
     private val notifyMutex = Mutex()
     @Volatile private var notifyAck: CompletableDeferred<Boolean>? = null
     @Volatile private var pendingAdvTag: ByteArray? = null
@@ -67,7 +67,7 @@ class FuseBleServer(
 
     fun updateBeaconTag(tagBytes: ByteArray) {
         pendingAdvTag = tagBytes.copyOf(8)
-        if (!ptaPaused && gattServer != null) {
+        if (!ptaPaused && gattServer != null && subscribedDevice == null) {
             stopAdvertisingOnly()
             startAdvertising(pendingAdvTag!!)
         }
@@ -87,6 +87,7 @@ class FuseBleServer(
                 if (newState == BluetoothGatt.STATE_DISCONNECTED && device == subscribedDevice) {
                     subscribedDevice = null
                     negotiatedMtu = 23
+                    reassembler = BleReassembler()
                     notifyAck?.complete(false)
                     onConnectionState(false)
                 }
@@ -103,10 +104,12 @@ class FuseBleServer(
                 if (descriptor.uuid == FuseProtocol.CCCD_UUID) {
                     if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
                         subscribedDevice = device
+                        reassembler = BleReassembler()
                         stopAdvertisingOnly()
                         onConnectionState(true)
                     } else if (device == subscribedDevice) {
                         subscribedDevice = null
+                        reassembler = BleReassembler()
                         onConnectionState(false)
                     }
                 }
@@ -199,9 +202,12 @@ class FuseBleServer(
                     @Suppress("DEPRECATION")
                     server.notifyCharacteristicChanged(dev, ch, false)
                 }
-                if (!ok) { notifyAck = null; return@withLock false }
+                if (!ok) {
+                    if (notifyAck === ack) notifyAck = null
+                    return@withLock false
+                }
                 val delivered = withTimeoutOrNull(3000L) { ack.await() } ?: false
-                notifyAck = null
+                if (notifyAck === ack) notifyAck = null
                 if (!delivered) return@withLock false
             }
             true
@@ -216,7 +222,9 @@ class FuseBleServer(
     fun stop() {
         stopAdvertisingOnly()
         subscribedDevice = null
+        reassembler = BleReassembler()
         notifyAck?.complete(false)
+        notifyAck = null
         runCatching { gattServer?.close() }
         gattServer = null
         txChar = null
