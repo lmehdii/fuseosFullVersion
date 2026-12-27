@@ -65,6 +65,7 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
     private val hasP2pPerms = mutableStateOf(false)
+    private val p2pPermanentlyDenied = mutableStateOf(false)
 
     private fun refreshPermState() {
         val fine = ContextCompat.checkSelfPermission(
@@ -78,6 +79,7 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
         } else true
         hasP2pPerms.value = fine && nearby
+        if (hasP2pPerms.value) p2pPermanentlyDenied.value = false
     }
 
     private fun hasBtPermissions(): Boolean {
@@ -100,6 +102,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by FuseRuntime.state.collectAsState()
             val p2pGranted by hasP2pPerms
+            val openSettingsNeeded by p2pPermanentlyDenied
             val reqList = remember {
                 buildList {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -117,6 +120,9 @@ class MainActivity : ComponentActivity() {
             }
             val perms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                 refreshPermState()
+                if (!hasP2pPerms.value && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                    p2pPermanentlyDenied.value = true
+                }
                 if (hasBtPermissions()) FuseCoreService.start(this)
             }
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -138,19 +144,17 @@ class MainActivity : ComponentActivity() {
                 FuseV3Screen(
                     state = state,
                     p2pPermsGranted = p2pGranted,
+                    openSettingsNeeded = openSettingsNeeded,
                     onRequestPerms = {
-                        if (shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
-                            perms.launch(reqList)
+                        if (p2pPermanentlyDenied.value) {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", packageName, null)
+                                )
+                            )
                         } else {
                             perms.launch(reqList)
-                            if (!hasP2pPerms.value) {
-                                startActivity(
-                                    Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.fromParts("package", packageName, null)
-                                    )
-                                )
-                            }
                         }
                     },
                     onToggleService = {
@@ -179,6 +183,7 @@ class MainActivity : ComponentActivity() {
 private fun FuseV3Screen(
     state: FuseUiState,
     p2pPermsGranted: Boolean,
+    openSettingsNeeded: Boolean,
     onRequestPerms: () -> Unit,
     onToggleService: () -> Unit,
     onApprovePair: () -> Unit,
@@ -231,7 +236,7 @@ private fun FuseV3Screen(
                             fontSize = 11.sp, color = Color(0xFFFDE68A), modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = onRequestPerms) {
-                            Text("Grant", color = Color(0xFFFBBF24), fontWeight = FontWeight.Bold)
+                            Text(if (openSettingsNeeded) "Settings" else "Grant", color = Color(0xFFFBBF24), fontWeight = FontWeight.Bold)
                         }
                     }
                 }
