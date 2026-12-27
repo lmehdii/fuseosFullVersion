@@ -13,7 +13,9 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -103,6 +105,7 @@ class FuseCoreService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("fuseos_v3_prefs", Context.MODE_PRIVATE) }
     private val clipboard by lazy { getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager }
     private val tmpDir by lazy { File(cacheDir, "fuseos_v3_tmp").apply { mkdirs() } }
@@ -126,6 +129,7 @@ class FuseCoreService : Service() {
     private var bleCrypto: TransportCryptoState? = null
     private var udpCrypto: TransportCryptoState? = null
     @Volatile private var wfdActive = false
+    @Volatile private var activeWfdPeer: InetSocketAddress? = null
     @Volatile private var authenticated = false
 
     private var lastNormX = 0.5f
@@ -168,6 +172,7 @@ class FuseCoreService : Service() {
     private var beaconJob: Job? = null
     private var schedulerJob: Job? = null
     private var telemetryJob: Job? = null
+    private var wfdPathJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -191,7 +196,8 @@ class FuseCoreService : Service() {
             onMessage = { kind, body -> handleBleMessage(kind, body) },
             onConnectionState = { connected ->
                 if (!connected) {
-                    authenticated = false; bleCrypto = null
+                    authenticated = false
+                    bleCrypto = null
                     if (!wfdActive) {
                         val tag = psk?.let { FuseCrypto.bleEpochTag(it) } ?: FuseProtocol.UNPAIRED_TAG
                         bleServer.resumeAdvertising(tag)
@@ -281,8 +287,13 @@ class FuseCoreService : Service() {
     }
 
     private fun onWfdPathLive(addr: InetSocketAddress) {
+        if (wfdActive && activeWfdPeer == addr) return
         wfdActive = true
+        activeWfdPeer = addr
+        wfdPathJob?.cancel()
+        wfdPathJob = null
         bleServer.pauseAdvertisingForPta()
+        qSignal.trySend(Unit)
         startFgNotification("Wi-Fi Direct UDP+FEC live (${addr.address.hostAddress})")
         FuseRuntime._state.update {
             it.copy(
@@ -330,12 +341,14 @@ class FuseCoreService : Service() {
                 val wPub = obj.optString("pub")
                 val wNonceB64 = obj.optString("nonce")
                 val cidHex = obj.optString("cid")
+                if (cidHex.length != 16) return
                 val wTag = runCatching { FuseCrypto.b64uDec(obj.optString("tag")) }.getOrNull() ?: return
                 val exp = FuseCrypto.hmacSha256(curPsk, "ai|$wPub|$wNonceB64|$cidHex".toByteArray(Charsets.UTF_8))
                 if (!FuseCrypto.constantTimeEq(exp, wTag)) return
 
-                val wNonce = FuseCrypto.b64uDec(wNonceB64)
-                val cidBytes = FuseCrypto.hexToBytes(cidHex)
+                val wNonce = runCatching { FuseCrypto.b64uDec(wNonceB64) }.getOrNull() ?: return
+                val cidBytes = runCatching { FuseCrypto.hexToBytes(cidHex) }.getOrNull() ?: return
+                if (cidBytes.size != 8) return
                 val (aKp, aPub) = FuseCrypto.genP256()
                 val aNonce = FuseCrypto.randBytes(16)
                 val aNonceB64 = FuseCrypto.b64uEnc(aNonce)
@@ -346,6 +359,7 @@ class FuseCoreService : Service() {
                 bleCrypto = TransportCryptoState(sk, cidBytes, FuseProtocol.TRANSPORT_BLE)
                 udpCrypto = TransportCryptoState(sk, cidBytes, FuseProtocol.TRANSPORT_UDP_WFD)
                 authenticated = true
+                qSignal.trySend(Unit)
 
                 val aTag = FuseCrypto.hmacSha256(curPsk, "aa|$aPub|$aNonceB64|$wNonceB64|$cidHex".toByteArray(Charsets.UTF_8))
                 FuseRuntime._state.update { it.copy(bleLive = true, linkMode = "BLE Whisper", statusText = "Auto-fused with $pairedName (v4 Forward Secret)") }
@@ -385,7 +399,8 @@ class FuseCoreService : Service() {
 
     fun unpair() {
         prefs.edit().remove("psk").remove("remote_name").apply()
-        psk = null; pairedName = ""; authenticated = false; bleCrypto = null
+        psk = null; pairedName = ""; authenticated = false
+        sesKey = null; cid = null; bleCrypto = null; udpCrypto = null
         closeWfd()
         bleServer.resumeAdvertising(FuseProtocol.UNPAIRED_TAG)
         FuseRuntime._state.update { it.copy(pairedName = "", pendingPairName = "", pendingPairSas = "", linkMode = "Pair Ready", statusText = "Unpaired.") }
@@ -421,9 +436,49 @@ class FuseCoreService : Service() {
             "clip" -> {
                 val text = obj.optString("text", "")
                 if (text.isNotEmpty()) {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("FuseOS", text))
+                    mainHandler.post {
+                        runCatching { clipboard.setPrimaryClip(ClipData.newPlainText("FuseOS", text)) }
+                    }
                     FuseRuntime._state.update { it.copy(lastClip = text) }
                 }
+            }
+            "wfd:connect_to_win" -> {
+                val ssid = obj.optString("ssid")
+                val pass = obj.optString("pass")
+                val rawPort = obj.optInt("udpPort", FuseProtocol.UDP_DATA_PORT)
+                val remoteUdpPort = if (rawPort in 1..65535) rawPort else FuseProtocol.UDP_DATA_PORT
+                if (ssid.isBlank() || pass.length < 8) {
+                    enqueueCtrl(JSONObject().put("kind", "wfd:client_failed").put("reason", "Invalid SSID/passphrase"))
+                    return
+                }
+                FuseRuntime._state.update { it.copy(statusText = "Joining PC WFD GO '$ssid'…") }
+                wfdEngine.connectToGroup(
+                    ssid = ssid,
+                    passphrase = pass,
+                    onReady = { ownerIp, localIp ->
+                        FuseRuntime._state.update { it.copy(statusText = "Joined PC WFD ($ownerIp) · validating UDP…") }
+                        enqueueCtrl(
+                            JSONObject()
+                                .put("kind", "wfd:client_joined")
+                                .put("ownerIp", ownerIp)
+                                .put("ip", localIp)
+                                .put("udpPort", udpTransport.boundPort)
+                        )
+                        wfdPathJob?.cancel()
+                        wfdPathJob = scope.launch {
+                            val target = InetSocketAddress(ownerIp, remoteUdpPort)
+                            repeat(30) {
+                                if (wfdActive) return@launch
+                                udpTransport.sendPathChallenge(target)
+                                delay(250L)
+                            }
+                        }
+                    },
+                    onError = { err ->
+                        FuseRuntime._state.update { it.copy(statusText = err) }
+                        enqueueCtrl(JSONObject().put("kind", "wfd:client_failed").put("reason", err))
+                    }
+                )
             }
             "wfd:req" -> {
                 val prefer2g = obj.optBoolean("prefer2g", true)
@@ -438,7 +493,7 @@ class FuseCoreService : Service() {
                     cidHex = cidHex,
                     onReady = { grp ->
                         FuseRuntime._state.update {
-                            it.copy(statusText = "Hidden WFD GO '${grp.p2pDeviceName}' ready · awaiting PC…")
+                            it.copy(statusText = "Hidden WFD GO '${grp.p2pDeviceName}' ready (${grp.freqMhz} MHz) · awaiting PC…")
                         }
                         enqueueCtrl(
                             JSONObject()
@@ -460,7 +515,7 @@ class FuseCoreService : Service() {
                 )
             }
             "wfd:stop" -> closeWfd()
-            "file:manifest" -> handleFileManifest(obj)
+            "file:manifest" -> runCatching { handleFileManifest(obj) }
             "file:need" -> {
                 val id = obj.optString("id")
                 val arr = obj.optJSONArray("indices") ?: return
@@ -470,7 +525,12 @@ class FuseCoreService : Service() {
             "file:nack" -> {
                 val id = obj.optString("id")
                 val idx = obj.optInt("idx", -1)
-                if (idx >= 0) enqueueBulkChunks(id, listOf(idx))
+                if (idx >= 0) {
+                    pendingOffers[id]?.let { offer ->
+                        if (idx in offer.lengths.indices) ledbat.onLoss(offer.lengths[idx])
+                    }
+                    enqueueBulkChunks(id, listOf(idx))
+                }
             }
             "file:verified" -> {
                 val id = obj.optString("id")
@@ -483,24 +543,38 @@ class FuseCoreService : Service() {
 
     private fun handleFileManifest(obj: JSONObject) {
         val id = obj.optString("id")
+        if (id.isBlank()) return
         val name = FuseProtocol.sanitizeName(obj.optString("name", "file.bin"))
         val rootHex = obj.optString("root")
+        if (rootHex.length < 24 || rootHex.length % 2 != 0) return
         val root = FuseCrypto.hexToBytes(rootHex)
         val leavesArr = obj.getJSONArray("leaves")
         val offsetsArr = obj.getJSONArray("offsets")
         val lengthsArr = obj.getJSONArray("lengths")
         val n = leavesArr.length()
+        if (n == 0 || offsetsArr.length() != n || lengthsArr.length() != n) return
         val leaves = List(n) { FuseCrypto.hexToBytes(leavesArr.getString(it)) }
         val offsets = LongArray(n) { offsetsArr.getLong(it) }
         val lengths = IntArray(n) { lengthsArr.getInt(it) }
 
-        val partFile = File(tmpDir, "${rootHex.take(24)}.part")
-        val bitFile = File(tmpDir, "${rootHex.take(24)}.bits")
+        val key = rootHex.take(24)
+        val partFile = File(tmpDir, "$key.part")
+        val bitFile = File(tmpDir, "$key.bits")
         val received = if (bitFile.exists()) BitSet.valueOf(bitFile.readBytes()) else BitSet(n)
         val missing = JSONArray()
         var savedBytes = 0L
         for (i in 0 until n) if (received.get(i)) savedBytes += lengths[i] else missing.put(i)
-        incomingFiles[id] = IncomingDeltaFile(id, name, root, leaves, offsets, lengths, received, partFile)
+        val rec = IncomingDeltaFile(id, name, root, leaves, offsets, lengths, received, partFile)
+        if (missing.length() == 0 && partFile.exists()) {
+            scope.launch {
+                val exported = exportAtomically(rec)
+                bitFile.delete()
+                enqueueCtrl(JSONObject().put("kind", "file:verified").put("id", id).put("verified", exported))
+                FuseRuntime._state.update { it.copy(lastTransfer = if (exported) "Saved ${rec.name} (cached)" else "Export failed") }
+            }
+            return
+        }
+        incomingFiles[id] = rec
         FuseRuntime._state.update {
             it.copy(
                 lastTransfer = "FastCDC delta: ${missing.length()}/$n missing",
@@ -548,19 +622,24 @@ class FuseCoreService : Service() {
             return
         }
         runCatching {
-            RandomAccessFile(rec.file, "rw").use { it.seek(rec.offsets[chunkIdx]); it.write(assembledChunk) }
-            synchronized(rec.received) {
+            var completed = false
+            val key = rec.root.toHex().take(24)
+            synchronized(rec) {
+                if (rec.received.get(chunkIdx)) return@synchronized
+                RandomAccessFile(rec.file, "rw").use { it.seek(rec.offsets[chunkIdx]); it.write(assembledChunk) }
                 rec.received.set(chunkIdx)
-                val key = rec.root.toHex().take(24)
                 File(tmpDir, "$key.bits").writeBytes(rec.received.toByteArray())
                 if (rec.received.cardinality() >= rec.leaves.size) {
                     incomingFiles.remove(id)
-                    scope.launch {
-                        val exported = exportAtomically(rec)
-                        File(tmpDir, "$key.bits").delete()
-                        enqueueCtrl(JSONObject().put("kind", "file:verified").put("id", id).put("verified", exported))
-                        FuseRuntime._state.update { it.copy(lastTransfer = if (exported) "Saved ${rec.name} (Merkle OK)" else "Export failed") }
-                    }
+                    completed = true
+                }
+            }
+            if (completed) {
+                scope.launch {
+                    val exported = exportAtomically(rec)
+                    File(tmpDir, "$key.bits").delete()
+                    enqueueCtrl(JSONObject().put("kind", "file:verified").put("id", id).put("verified", exported))
+                    FuseRuntime._state.update { it.copy(lastTransfer = if (exported) "Saved ${rec.name} (Merkle OK)" else "Export failed") }
                 }
             }
         }
@@ -584,7 +663,11 @@ class FuseCoreService : Service() {
     } catch (_: Exception) { false } finally { rec.file.delete() }
 
     private fun closeWfd() {
+        wfdPathJob?.cancel()
+        wfdPathJob = null
         wfdActive = false
+        activeWfdPeer = null
+        ledbat.resetFlight()
         udpTransport.resetPeer()
         wfdEngine.teardown()
         val tag = psk?.let { FuseCrypto.bleEpochTag(it) } ?: FuseProtocol.UNPAIRED_TAG
@@ -614,6 +697,10 @@ class FuseCoreService : Service() {
 
     private suspend fun runScheduler() {
         while (true) {
+            if (!authenticated && !wfdActive) {
+                qSignal.receive()
+                continue
+            }
             var bulkBatch: List<ByteArray>? = null
             val next: Pair<Int, ByteArray>? = synchronized(qLock) {
                 when {
@@ -622,8 +709,9 @@ class FuseCoreService : Service() {
                     qMedia.isNotEmpty() -> FuseProtocol.LANE_MEDIA to qMedia.removeFirst()
                     qBulk.isNotEmpty() -> {
                         if (wfdActive) {
-                            val list = ArrayList<ByteArray>(BULK_FEC_BATCH)
-                            while (list.size < BULK_FEC_BATCH && qBulk.isNotEmpty()) {
+                            val maxItems = minOf(BULK_FEC_BATCH, maxOf(1, ledbat.currentCwndBytes() / 1200))
+                            val list = ArrayList<ByteArray>(maxItems)
+                            while (list.size < maxItems && qBulk.isNotEmpty()) {
                                 list.add(byteArrayOf(FuseProtocol.LANE_BULK.toByte()) + qBulk.removeFirst())
                             }
                             bulkBatch = list
@@ -636,10 +724,10 @@ class FuseCoreService : Service() {
                 }
             }
             if (next == null && bulkBatch == null) { qSignal.receive(); continue }
-            if (!authenticated && !wfdActive) continue
 
             val batch = bulkBatch
             if (batch != null) {
+                ledbat.decayStaleInFlight()
                 val estBytes = batch.sumOf { it.size }
                 if (!ledbat.canSend(estBytes)) {
                     synchronized(qLock) {
@@ -647,7 +735,7 @@ class FuseCoreService : Service() {
                             qBulk.addFirst(batch[i].copyOfRange(1, batch[i].size))
                         }
                     }
-                    delay(2)
+                    delay(4)
                     continue
                 }
                 val sent = udpTransport.sendFecBlock(
@@ -734,7 +822,11 @@ class FuseCoreService : Service() {
     }
 
     fun releaseWfd() {
-        enqueueCtrl(JSONObject().put("kind", "wfd:stop"))
+        val stopBytes = JSONObject().put("kind", "wfd:stop").toString().toByteArray(Charsets.UTF_8)
+        if (wfdActive) udpTransport.sendRaw(FuseProtocol.LANE_CTRL, stopBytes, dupCount = 2)
+        scope.launch {
+            bleCrypto?.seal(FuseProtocol.LANE_CTRL, stopBytes)?.let { bleServer.sendPayload(FuseProtocol.BLE_KIND_FRAME, it) }
+        }
         closeWfd()
     }
 
