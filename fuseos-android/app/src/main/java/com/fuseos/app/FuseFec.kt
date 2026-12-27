@@ -162,11 +162,13 @@ class FecBlockReceiver(
     }
 
     private val blocks = LinkedHashMap<Long, BlockState>()
+    private val completedBlocks = LinkedHashMap<Long, Unit>()
     @Volatile var totalShardsRecovered: Long = 0L
         private set
 
     fun feed(pkt: ByteArray) {
         val s = FuseFec.unpackShard(pkt) ?: return
+        if (completedBlocks.containsKey(s.blockId)) return
         val state = blocks.getOrPut(s.blockId) {
             if (blocks.size >= maxPendingBlocks) blocks.keys.firstOrNull()?.let { blocks.remove(it) }
             BlockState(s.k, s.r, s.data.size)
@@ -186,7 +188,12 @@ class FecBlockReceiver(
             }
         }
         blocks.remove(s.blockId)
+        if (completedBlocks.size >= 256) completedBlocks.keys.firstOrNull()?.let { completedBlocks.remove(it) }
+        completedBlocks[s.blockId] = Unit
     }
 
-    fun clear() = blocks.clear()
+    fun clear() {
+        blocks.clear()
+        completedBlocks.clear()
+    }
 }
