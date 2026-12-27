@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.Surface
@@ -39,9 +40,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
-import java.net.Inet4Address
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.KeyPair
@@ -129,6 +128,7 @@ class FuseCoreService : Service() {
     private var udpCrypto: TransportCryptoState? = null
     @Volatile private var wfdActive = false
     @Volatile private var authenticated = false
+    @Volatile private var p2pRendezvousUntilMs = 0L
 
     private var lastNormX = 0.5f
     private var lastNormY = 0.5f
@@ -171,6 +171,7 @@ class FuseCoreService : Service() {
     private var schedulerJob: Job? = null
     private var telemetryJob: Job? = null
     private var pathChallengeJob: Job? = null
+    private var rendezvousTimeoutJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -195,15 +196,16 @@ class FuseCoreService : Service() {
             onConnectionState = { connected ->
                 if (!connected) {
                     authenticated = false; bleCrypto = null
-                    if (!wfdActive) {
+                    val inQuiet = SystemClock.elapsedRealtime() < p2pRendezvousUntilMs
+                    if (!wfdActive && !inQuiet) {
                         val tag = psk?.let { FuseCrypto.bleEpochTag(it) } ?: FuseProtocol.UNPAIRED_TAG
                         bleServer.resumeAdvertising(tag)
                     }
                     FuseRuntime._state.update {
                         it.copy(
                             bleLive = false,
-                            linkMode = if (wfdActive) "5GHz WFD" else "Beacon",
-                            statusText = if (wfdActive) "UDP+FEC live (BLE asleep)" else "Advertising invisible BLE…"
+                            linkMode = if (wfdActive) "WFD Live" else if (inQuiet) "P2P Quiet" else "Beacon",
+                            statusText = if (wfdActive) "WFD live (BLE asleep)" else if (inQuiet) it.statusText else "Advertising invisible BLE…"
                         )
                     }
                 } else {
@@ -226,7 +228,7 @@ class FuseCoreService : Service() {
             return START_NOT_STICKY
         }
         prefs.edit().putBoolean("tile_active", true).apply()
-        startFgNotification("Pure BLE + WFD/UDP ready")
+        startFgNotification("Pure BLE + concurrent WFD ready")
         acquireLocks()
         startRadios()
         return START_STICKY
@@ -269,7 +271,9 @@ class FuseCoreService : Service() {
             while (true) {
                 delay(45_000L)
                 val cur = psk ?: continue
-                if (!authenticated && !wfdActive) bleServer.updateBeaconTag(FuseCrypto.bleEpochTag(cur))
+                if (!authenticated && !wfdActive && SystemClock.elapsedRealtime() >= p2pRendezvousUntilMs) {
+                    bleServer.updateBeaconTag(FuseCrypto.bleEpochTag(cur))
+                }
             }
         }
         FuseRuntime._state.update {
@@ -283,41 +287,21 @@ class FuseCoreService : Service() {
 
     private fun onWfdPathLive(addr: InetSocketAddress) {
         wfdActive = true
+        p2pRendezvousUntilMs = 0L
+        rendezvousTimeoutJob?.cancel()
+        rendezvousTimeoutJob = null
         pathChallengeJob?.cancel()
         pathChallengeJob = null
         bleServer.pauseAdvertisingForPta()
-        startFgNotification("High-speed UDP+FEC live (${addr.address.hostAddress})")
+        startFgNotification("Wi-Fi Direct UDP+FEC live (${addr.address.hostAddress})")
         FuseRuntime._state.update {
             it.copy(
                 wfdLive = true,
-                linkMode = "5GHz WFD",
-                statusText = "High-speed UDP+FEC live (${addr.address.hostAddress})",
-                telemetry = it.telemetry.copy(activePath = "UDP ${addr.address.hostAddress}", ptaBlePaused = true)
+                linkMode = "WFD Live",
+                statusText = "Concurrent WFD live (normal Wi-Fi untouched)",
+                telemetry = it.telemetry.copy(activePath = "WFD ${addr.address.hostAddress}", ptaBlePaused = true)
             )
         }
-    }
-
-    private fun getLocalIpv4(preferP2p: Boolean): String? {
-        return runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            var fallback: String? = null
-            for (iface in ifaces) {
-                if (!iface.isUp || iface.isLoopback) continue
-                val n = iface.name.lowercase()
-                val isP2p = n.contains("p2p")
-                val isWlan = n.startsWith("wlan") || n.startsWith("swlan")
-                if (preferP2p && !isP2p) continue
-                if (!preferP2p && !isWlan) continue
-                for (addr in iface.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        if (isP2p && (ip.startsWith("192.168.49.") || ip.startsWith("192.168.137."))) return ip
-                        fallback = ip
-                    }
-                }
-            }
-            fallback
-        }.getOrNull()
     }
 
     private fun handleBleMessage(kind: Byte, body: ByteArray) {
@@ -374,7 +358,7 @@ class FuseCoreService : Service() {
                 authenticated = true
 
                 val aTag = FuseCrypto.hmacSha256(curPsk, "aa|$aPub|$aNonceB64|$wNonceB64|$cidHex".toByteArray(Charsets.UTF_8))
-                FuseRuntime._state.update { it.copy(bleLive = true, linkMode = "BLE Whisper", statusText = "Auto-fused with $pairedName (v3 Forward Secret)") }
+                FuseRuntime._state.update { it.copy(bleLive = true, linkMode = "BLE Whisper", statusText = "Auto-fused with $pairedName (v4 Forward Secret)") }
                 scope.launch {
                     val ack = JSONObject()
                         .put("kind", "auth:ack")
@@ -442,18 +426,6 @@ class FuseCoreService : Service() {
         }
     }
 
-    private fun startUdpChallenges(dstIp: String, dstPort: Int) {
-        pathChallengeJob?.cancel()
-        pathChallengeJob = scope.launch {
-            val dst = InetSocketAddress(dstIp, dstPort)
-            repeat(28) {
-                if (wfdActive) return@launch
-                udpTransport.sendPathChallenge(dst)
-                delay(300L)
-            }
-        }
-    }
-
     private fun handleCtrl(obj: JSONObject) {
         when (obj.optString("kind")) {
             "clip" -> {
@@ -463,93 +435,75 @@ class FuseCoreService : Service() {
                     FuseRuntime._state.update { it.copy(lastClip = text) }
                 }
             }
-            "lan:req" -> {
-                val winIp = obj.optString("ip")
-                val winUdp = obj.optInt("udpPort", FuseProtocol.UDP_DATA_PORT)
-                val myLanIp = getLocalIpv4(preferP2p = false).orEmpty()
-                FuseRuntime._state.update { it.copy(statusText = "Testing direct LAN UDP ($winIp)…") }
-                enqueueCtrl(
-                    JSONObject()
-                        .put("kind", "lan:ack")
-                        .put("ip", myLanIp)
-                        .put("udpPort", udpTransport.boundPort)
-                )
-                if (winIp.isNotBlank()) startUdpChallenges(winIp, winUdp)
-            }
-            "wfd:p2p_listen" -> {
+            "wfd:rendezvous" -> {
                 val winName = obj.optString("name", pairedName)
                 val winMacsArr = obj.optJSONArray("macs")
                 val winMacs = if (winMacsArr == null) emptyList() else List(winMacsArr.length()) { winMacsArr.getString(it) }
+                val prefer2g = obj.optBoolean("prefer2g", true)
+                val rawFreq = obj.optInt("freqMhz", 0)
                 val winUdp = obj.optInt("udpPort", FuseProtocol.UDP_DATA_PORT)
-                FuseRuntime._state.update { it.copy(statusText = "Scanning P2P for $winName…") }
-                wfdEngine.connectToWindowsP2p(
+                val cidHex = cid?.toHex().orEmpty()
+
+                p2pRendezvousUntilMs = SystemClock.elapsedRealtime() + 15_000L
+                bleServer.pauseAdvertisingForPta()
+                rendezvousTimeoutJob?.cancel()
+                rendezvousTimeoutJob = scope.launch {
+                    delay(15_500L)
+                    p2pRendezvousUntilMs = 0L
+                    if (!wfdActive && !authenticated) {
+                        val tag = psk?.let { FuseCrypto.bleEpochTag(it) } ?: FuseProtocol.UNPAIRED_TAG
+                        bleServer.resumeAdvertising(tag)
+                        FuseRuntime._state.update {
+                            it.copy(linkMode = "Beacon", statusText = "P2P window ended · BLE re-linking…")
+                        }
+                    }
+                }
+
+                FuseRuntime._state.update {
+                    it.copy(
+                        linkMode = "P2P Quiet",
+                        statusText = "Quiet-radio P2P scan for $winName…",
+                        telemetry = it.telemetry.copy(ptaBlePaused = true)
+                    )
+                }
+
+                wfdEngine.runP2pRendezvous(
                     winName = winName,
                     winMacs = winMacs,
+                    prefer2g = prefer2g,
+                    preferredFreqMhz = if (rawFreq in 2412..5825) rawFreq else null,
+                    cidHex = cidHex,
                     onProgress = { msg -> FuseRuntime._state.update { it.copy(statusText = msg) } },
                     onConnected = { isGo, goIp ->
                         if (isGo) {
                             FuseRuntime._state.update { it.copy(statusText = "P2P linked (GO $goIp) · awaiting PC UDP…") }
                         } else {
                             FuseRuntime._state.update { it.copy(statusText = "P2P linked ($goIp) · validating UDP…") }
-                            startUdpChallenges(goIp, winUdp)
+                            pathChallengeJob?.cancel()
+                            pathChallengeJob = scope.launch {
+                                val dst = InetSocketAddress(goIp, winUdp)
+                                repeat(28) {
+                                    if (wfdActive) return@launch
+                                    udpTransport.sendPathChallenge(dst)
+                                    delay(300L)
+                                }
+                            }
                         }
                     },
-                    onError = { err ->
-                        FuseRuntime._state.update { it.copy(statusText = err) }
-                        enqueueCtrl(JSONObject().put("kind", "wfd:p2p_failed").put("reason", err))
-                    }
-                )
-            }
-            "wfd:req" -> {
-                val rawFreq = obj.optInt("freqMhz", 0)
-                val freq = if (rawFreq in FuseProtocol.NON_DFS_5GHZ_FREQS || rawFreq in 2412..2472) rawFreq else null
-                val cidHex = cid?.toHex().orEmpty()
-                FuseRuntime._state.update { it.copy(statusText = "Raising concurrent WFD (${if (freq == null) "AUTO" else "$freq MHz"})…") }
-                wfdEngine.startGroupOwner(
-                    preferredFreqMhz = freq,
-                    cidHex = cidHex,
-                    onReady = { grp ->
+                    onGoReady = { grp ->
                         FuseRuntime._state.update {
-                            it.copy(statusText = "WFD GO ${grp.ssid} (${grp.freqMhz} MHz) ready · awaiting PC…")
+                            it.copy(statusText = "Hidden P2P GO ${grp.ssid} (${grp.freqMhz} MHz) · awaiting PC…")
                         }
-                        enqueueCtrl(
-                            JSONObject()
-                                .put("kind", "wfd:ready")
-                                .put("name", grp.ssid)
-                                .put("mac", grp.ownerMac)
-                                .put("ip", grp.ownerIp)
-                                .put("pass", grp.passphrase)
-                                .put("freqMhz", grp.freqMhz)
-                                .put("udpPort", udpTransport.boundPort)
-                        )
                     },
                     onError = { err ->
+                        p2pRendezvousUntilMs = 0L
                         FuseRuntime._state.update { it.copy(statusText = err) }
-                        enqueueCtrl(JSONObject().put("kind", "wfd:go_failed").put("reason", err))
-                    }
-                )
-            }
-            "wfd:connect_to_win" -> {
-                val ssid = obj.optString("ssid")
-                val pass = obj.optString("pass")
-                val winUdp = obj.optInt("udpPort", FuseProtocol.UDP_DATA_PORT)
-                FuseRuntime._state.update { it.copy(statusText = "Joining PC Virtual Adapter ($ssid)…") }
-                wfdEngine.connectToWindowsGo(
-                    ssid, pass,
-                    onConnected = { goIp ->
-                        val p2pIp = getLocalIpv4(preferP2p = true).orEmpty()
-                        FuseRuntime._state.update { it.copy(statusText = "Joined $ssid ($p2pIp -> $goIp) · punching UDP…") }
-                        enqueueCtrl(
-                            JSONObject()
-                                .put("kind", "wfd:peer_ip")
-                                .put("ip", p2pIp)
-                                .put("udpPort", udpTransport.boundPort)
-                        )
-                        startUdpChallenges(goIp, winUdp)
-                    },
-                    onError = { err ->
-                        FuseRuntime._state.update { it.copy(statusText = err) }
-                        enqueueCtrl(JSONObject().put("kind", "wfd:join_failed").put("reason", err))
+                        if (authenticated) {
+                            enqueueCtrl(JSONObject().put("kind", "wfd:go_failed").put("reason", err))
+                        } else {
+                            val tag = psk?.let { FuseCrypto.bleEpochTag(it) } ?: FuseProtocol.UNPAIRED_TAG
+                            bleServer.resumeAdvertising(tag)
+                        }
                     }
                 )
             }
@@ -678,6 +632,9 @@ class FuseCoreService : Service() {
     } catch (_: Exception) { false } finally { rec.file.delete() }
 
     private fun closeWfd() {
+        p2pRendezvousUntilMs = 0L
+        rendezvousTimeoutJob?.cancel()
+        rendezvousTimeoutJob = null
         pathChallengeJob?.cancel()
         pathChallengeJob = null
         wfdActive = false
