@@ -51,7 +51,7 @@ object FuseProtocol {
     const val SEQ_MASK = Long.MAX_VALUE
 
     const val UDP_DATA_PORT = 45557
-    const val UDP_MTU_PAYLOAD = 1140
+    const val UDP_MTU_PAYLOAD = 1380
 
     val NON_DFS_5GHZ_FREQS = listOf(5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805)
 
