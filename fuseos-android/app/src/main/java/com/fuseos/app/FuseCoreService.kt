@@ -37,6 +37,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
@@ -76,7 +77,7 @@ data class FuseUiState(
     val telemetry: FuseTelemetry = FuseTelemetry()
 )
 
-/** Global process-wide runtime handle shared by MainActivity and FuseTileService (headless!). */
+/** Global process-wide runtime handle shared by MainActivity and FuseTileService (headless). */
 object FuseRuntime {
     val _state = MutableStateFlow(FuseUiState())
     val state: StateFlow<FuseUiState> = _state.asStateFlow()
@@ -89,6 +90,8 @@ class FuseCoreService : Service() {
         const val NOTIF_ID = 7703
         const val ACTION_START = "com.fuseos.app.START_CORE"
         const val ACTION_STOP = "com.fuseos.app.STOP_CORE"
+        private const val BULK_FRAG_MAX = 1070
+        private const val BULK_FEC_BATCH = 16
 
         fun start(context: Context) {
             val i = Intent(context, FuseCoreService::class.java).setAction(ACTION_START)
@@ -139,12 +142,24 @@ class FuseCoreService : Service() {
     private val qBulk = ArrayDeque<ByteArray>()
     private val qSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
 
+    private class ChunkAssembly(val buf: ByteArray, val fragCount: Int) {
+        val frags = BitSet(fragCount)
+        var gotFrags = 0
+    }
+
     private data class IncomingDeltaFile(
         val id: String, val name: String, val root: ByteArray,
         val leaves: List<ByteArray>, val offsets: LongArray, val lengths: IntArray,
-        val received: BitSet, val file: File
+        val received: BitSet, val file: File,
+        val assembling: ConcurrentHashMap<Int, ChunkAssembly> = ConcurrentHashMap()
     )
     private val incomingFiles = ConcurrentHashMap<String, IncomingDeltaFile>()
+
+    private data class PendingSendOffer(
+        val id: String, val idBytes: ByteArray, val txFile: File,
+        val offsets: LongArray, val lengths: IntArray
+    )
+    private val pendingOffers = ConcurrentHashMap<String, PendingSendOffer>()
 
     private val videoDecoder = FuseVideoDecoder { enqueueCtrl(JSONObject().put("kind", "media:idr")) }
     private lateinit var bleServer: FuseBleServer
@@ -154,6 +169,7 @@ class FuseCoreService : Service() {
     private var beaconJob: Job? = null
     private var schedulerJob: Job? = null
     private var telemetryJob: Job? = null
+    private var pathChallengeJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -171,7 +187,7 @@ class FuseCoreService : Service() {
                 if (inner.isNotEmpty()) handleLane(inner[0].toInt() and 0xFF, inner.copyOfRange(1, inner.size))
             }
         }
-        wfdEngine = FuseWfdEngine(this, scope)
+        wfdEngine = FuseWfdEngine(this, scope).also { it.warmUp() }
         bleServer = FuseBleServer(
             context = this,
             onMessage = { kind, body -> handleBleMessage(kind, body) },
@@ -182,9 +198,17 @@ class FuseCoreService : Service() {
                         val tag = psk?.let { FuseCrypto.bleEpochTag(it) } ?: FuseProtocol.UNPAIRED_TAG
                         bleServer.resumeAdvertising(tag)
                     }
-                    FuseRuntime._state.update { it.copy(bleLive = false, linkMode = if (wfdActive) "5GHz WFD" else "Beacon", statusText = if (wfdActive) "WFD live (BLE asleep)" else "Advertising invisible BLE…") }
+                    FuseRuntime._state.update {
+                        it.copy(
+                            bleLive = false,
+                            linkMode = if (wfdActive) "5GHz WFD" else "Beacon",
+                            statusText = if (wfdActive) "WFD live (BLE asleep)" else "Advertising invisible BLE…"
+                        )
+                    }
                 } else {
-                    FuseRuntime._state.update { it.copy(bleLive = true, linkMode = "BLE Whisper", statusText = "BLE connected · authenticating…") }
+                    FuseRuntime._state.update {
+                        it.copy(bleLive = true, linkMode = "BLE Whisper", statusText = "BLE connected · authenticating…")
+                    }
                 }
             },
             onError = { err -> FuseRuntime._state.update { it.copy(statusText = err) } }
@@ -209,7 +233,9 @@ class FuseCoreService : Service() {
 
     private fun startFgNotification(text: String) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "FuseOS Radio", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "FuseOS Radio", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
+        )
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("FuseOS Pure Radio")
@@ -256,14 +282,16 @@ class FuseCoreService : Service() {
 
     private fun onWfdPathLive(addr: InetSocketAddress) {
         wfdActive = true
-        // RTL8821CE coexistence: stop BLE advertising to avoid single-antenna 2.4/5 GHz contention!
+        pathChallengeJob?.cancel()
+        pathChallengeJob = null
+        // RTL8821CE coexistence: stop BLE advertising to avoid single-antenna 2.4/5 GHz contention.
         bleServer.pauseAdvertisingForPta()
         startFgNotification("5 GHz Wi-Fi Direct UDP+FEC live (${addr.address.hostAddress})")
         FuseRuntime._state.update {
             it.copy(
                 wfdLive = true,
                 linkMode = "5GHz WFD",
-                statusText = "Concurrent WFD live (normal Wi-Fi untouched!)",
+                statusText = "Concurrent WFD live (normal Wi-Fi untouched)",
                 telemetry = it.telemetry.copy(activePath = "WFD ${addr.address.hostAddress}", ptaBlePaused = true)
             )
         }
@@ -419,7 +447,10 @@ class FuseCoreService : Service() {
                                 .put("udpPort", udpTransport.boundPort)
                         )
                     },
-                    onError = { err -> FuseRuntime._state.update { it.copy(statusText = err) } }
+                    onError = { err ->
+                        FuseRuntime._state.update { it.copy(statusText = "$err Asking PC to host WFD…") }
+                        enqueueCtrl(JSONObject().put("kind", "wfd:go_failed").put("reason", err))
+                    }
                 )
             }
             "wfd:connect_to_win" -> {
@@ -430,16 +461,37 @@ class FuseCoreService : Service() {
                 wfdEngine.connectToWindowsGo(
                     ssid, pass,
                     onConnected = { goIp ->
-                        udpTransport.sendPathChallenge(InetSocketAddress(goIp, winUdp))
+                        pathChallengeJob?.cancel()
+                        pathChallengeJob = scope.launch {
+                            val dst = InetSocketAddress(goIp, winUdp)
+                            repeat(20) {
+                                if (wfdActive) return@launch
+                                udpTransport.sendPathChallenge(dst)
+                                delay(350L)
+                            }
+                        }
                     },
                     onError = { err -> FuseRuntime._state.update { it.copy(statusText = err) } }
                 )
             }
             "wfd:stop" -> closeWfd()
             "file:manifest" -> handleFileManifest(obj)
+            "file:need" -> {
+                val id = obj.optString("id")
+                val arr = obj.optJSONArray("indices") ?: return
+                val list = List(arr.length()) { arr.getInt(it) }
+                enqueueBulkChunks(id, list)
+            }
+            "file:nack" -> {
+                val id = obj.optString("id")
+                val idx = obj.optInt("idx", -1)
+                if (idx >= 0) enqueueBulkChunks(id, listOf(idx))
+            }
             "file:verified" -> {
+                val id = obj.optString("id")
+                pendingOffers.remove(id)?.txFile?.delete()
                 val ok = obj.optBoolean("verified")
-                FuseRuntime._state.update { it.copy(lastTransfer = if (ok) "Merkle verified & delivered ✓" else "Leaf mismatch") }
+                FuseRuntime._state.update { it.copy(lastTransfer = if (ok) "Merkle verified & delivered" else "Leaf mismatch") }
             }
         }
     }
@@ -474,22 +526,46 @@ class FuseCoreService : Service() {
     }
 
     private fun handleBulkChunk(p: ByteArray) {
-        if (p.size < 6) return
+        if (p.size < 18) return
         val idLen = p[0].toInt() and 0xFF
-        if (p.size < 1 + idLen + 4) return
+        if (idLen == 0 || p.size < 1 + idLen + 16) return
         val id = String(p, 1, idLen, Charsets.UTF_8)
-        val idx = ByteBuffer.wrap(p, 1 + idLen, 4).order(ByteOrder.BIG_ENDIAN).int
-        val data = p.copyOfRange(1 + idLen + 4, p.size)
+        val bb = ByteBuffer.wrap(p, 1 + idLen, 16).order(ByteOrder.BIG_ENDIAN)
+        val chunkIdx = bb.int
+        val fragIdx = bb.short.toInt() and 0xFFFF
+        val fragCount = bb.short.toInt() and 0xFFFF
+        val totalLen = bb.int
+        val fragOff = bb.int
+        val fragData = p.copyOfRange(1 + idLen + 16, p.size)
+
         val rec = incomingFiles[id] ?: return
-        if (idx !in rec.leaves.indices) return
-        if (!FuseCrypto.constantTimeEq(FuseMerkle.hashLeaf(data), rec.leaves[idx])) {
-            enqueueCtrl(JSONObject().put("kind", "file:nack").put("id", id).put("idx", idx))
+        if (chunkIdx !in rec.leaves.indices) return
+        if (fragCount < 1 || fragIdx >= fragCount || totalLen != rec.lengths[chunkIdx]) return
+        if (fragOff < 0 || fragOff + fragData.size > totalLen) return
+
+        val assembledChunk: ByteArray? = synchronized(rec) {
+            if (rec.received.get(chunkIdx)) return@synchronized null
+            val asm = rec.assembling.getOrPut(chunkIdx) { ChunkAssembly(ByteArray(totalLen), fragCount) }
+            if (asm.fragCount != fragCount || asm.buf.size != totalLen) return@synchronized null
+            if (!asm.frags.get(fragIdx)) {
+                System.arraycopy(fragData, 0, asm.buf, fragOff, fragData.size)
+                asm.frags.set(fragIdx)
+                asm.gotFrags++
+            }
+            if (asm.gotFrags >= fragCount) {
+                rec.assembling.remove(chunkIdx)
+                asm.buf
+            } else null
+        } ?: return
+
+        if (!FuseCrypto.constantTimeEq(FuseMerkle.hashLeaf(assembledChunk), rec.leaves[chunkIdx])) {
+            enqueueCtrl(JSONObject().put("kind", "file:nack").put("id", id).put("idx", chunkIdx))
             return
         }
         runCatching {
-            RandomAccessFile(rec.file, "rw").use { it.seek(rec.offsets[idx]); it.write(data) }
+            RandomAccessFile(rec.file, "rw").use { it.seek(rec.offsets[chunkIdx]); it.write(assembledChunk) }
             synchronized(rec.received) {
-                rec.received.set(idx)
+                rec.received.set(chunkIdx)
                 val key = rec.root.toHex().take(24)
                 File(tmpDir, "$key.bits").writeBytes(rec.received.toByteArray())
                 if (rec.received.cardinality() >= rec.leaves.size) {
@@ -498,7 +574,7 @@ class FuseCoreService : Service() {
                         val exported = exportAtomically(rec)
                         File(tmpDir, "$key.bits").delete()
                         enqueueCtrl(JSONObject().put("kind", "file:verified").put("id", id).put("verified", exported))
-                        FuseRuntime._state.update { it.copy(lastTransfer = if (exported) "Saved ${rec.name} (Merkle ✓)" else "Export failed") }
+                        FuseRuntime._state.update { it.copy(lastTransfer = if (exported) "Saved ${rec.name} (Merkle OK)" else "Export failed") }
                     }
                 }
             }
@@ -523,6 +599,8 @@ class FuseCoreService : Service() {
     } catch (_: Exception) { false } finally { rec.file.delete() }
 
     private fun closeWfd() {
+        pathChallengeJob?.cancel()
+        pathChallengeJob = null
         wfdActive = false
         udpTransport.resetPeer()
         wfdEngine.teardown()
@@ -553,27 +631,59 @@ class FuseCoreService : Service() {
 
     private suspend fun runScheduler() {
         while (true) {
+            var bulkBatch: List<ByteArray>? = null
             val next: Pair<Int, ByteArray>? = synchronized(qLock) {
                 when {
                     qReflex.isNotEmpty() -> FuseProtocol.LANE_REFLEX to qReflex.removeFirst()
                     qCtrl.isNotEmpty() -> FuseProtocol.LANE_CTRL to qCtrl.removeFirst()
                     qMedia.isNotEmpty() -> FuseProtocol.LANE_MEDIA to qMedia.removeFirst()
-                    qBulk.isNotEmpty() -> FuseProtocol.LANE_BULK to qBulk.removeFirst()
+                    qBulk.isNotEmpty() -> {
+                        if (wfdActive) {
+                            val list = ArrayList<ByteArray>(BULK_FEC_BATCH)
+                            while (list.size < BULK_FEC_BATCH && qBulk.isNotEmpty()) {
+                                list.add(byteArrayOf(FuseProtocol.LANE_BULK.toByte()) + qBulk.removeFirst())
+                            }
+                            bulkBatch = list
+                            null
+                        } else {
+                            FuseProtocol.LANE_BULK to qBulk.removeFirst()
+                        }
+                    }
                     else -> null
                 }
             }
-            if (next == null) { qSignal.receive(); continue }
+            if (next == null && bulkBatch == null) { qSignal.receive(); continue }
             if (!authenticated && !wfdActive) continue
-            val (lane, plain) = next
+
+            val batch = bulkBatch
+            if (batch != null) {
+                val estBytes = batch.sumOf { it.size }
+                if (!ledbat.canSend(estBytes)) {
+                    synchronized(qLock) {
+                        for (i in batch.size - 1 downTo 0) {
+                            qBulk.addFirst(batch[i].copyOfRange(1, batch[i].size))
+                        }
+                    }
+                    delay(2)
+                    continue
+                }
+                val sent = udpTransport.sendFecBlock(
+                    ++fecBlockSeq,
+                    FuseProtocol.LANE_BULK,
+                    batch,
+                    ledbat.recommendedParity(batch.size)
+                )
+                ledbat.onSend(sent)
+                continue
+            }
+
+            val (lane, plain) = next!!
             if (wfdActive) {
                 when (lane) {
                     FuseProtocol.LANE_REFLEX -> udpTransport.sendRaw(lane, plain, dupCount = 2)
-                    FuseProtocol.LANE_BULK -> {
-                        if (!ledbat.canSend(plain.size)) { delay(2); enqueue(lane, plain); continue }
+                    FuseProtocol.LANE_MEDIA -> {
                         val inner = byteArrayOf(lane.toByte()) + plain
-                        val parts = inner.toList().chunked(FuseProtocol.UDP_MTU_PAYLOAD - 16).map { it.toByteArray() }
-                        val sent = udpTransport.sendFecBlock(++fecBlockSeq, lane, parts, ledbat.recommendedParity(parts.size))
-                        ledbat.onSend(sent)
+                        udpTransport.sendFecBlock(++fecBlockSeq, lane, listOf(inner), ledbat.recommendedParity(1))
                     }
                     else -> udpTransport.sendRaw(lane, plain)
                 }
@@ -657,26 +767,77 @@ class FuseCoreService : Service() {
             val clean = FuseProtocol.sanitizeName(name)
             val id = FuseCrypto.randBytes(6).toHex()
             val idBytes = id.toByteArray(Charsets.US_ASCII)
+            val txFile = File(tmpDir, "$id.tx")
             val leaves = ArrayList<ByteArray>()
-            val offsets = JSONArray()
-            val lengths = JSONArray()
-            val chunks = ArrayList<ByteArray>()
+            val offsetList = ArrayList<Long>()
+            val lengthList = ArrayList<Int>()
+
             val root = contentResolver.openInputStream(uri)?.use { ins ->
-                FuseFastCdc.chunkStream(ins) { meta, bytes ->
-                    leaves.add(meta.leafHash); offsets.put(meta.offset); lengths.put(meta.length); chunks.add(bytes)
+                FileOutputStream(txFile).use { fos ->
+                    FuseFastCdc.chunkStream(ins) { meta, bytes ->
+                        leaves.add(meta.leafHash)
+                        offsetList.add(meta.offset)
+                        lengthList.add(meta.length)
+                        fos.write(bytes)
+                    }
                 }
-            } ?: return@launch
+            } ?: run { txFile.delete(); return@launch }
+
+            if (leaves.isEmpty()) {
+                txFile.delete()
+                FuseRuntime._state.update { it.copy(lastTransfer = "Cannot send empty 0-byte file") }
+                return@launch
+            }
+
+            if (pendingOffers.size >= 4) {
+                pendingOffers.keys.firstOrNull()?.let { k -> pendingOffers.remove(k)?.txFile?.delete() }
+            }
+            val offsets = offsetList.toLongArray()
+            val lengths = lengthList.toIntArray()
+            pendingOffers[id] = PendingSendOffer(id, idBytes, txFile, offsets, lengths)
+
+            val offsetsJson = JSONArray().apply { offsets.forEach { put(it) } }
+            val lengthsJson = JSONArray().apply { lengths.forEach { put(it) } }
             enqueueCtrl(
                 JSONObject().put("kind", "file:manifest").put("id", id).put("name", clean)
                     .put("root", root.toHex()).put("leaves", JSONArray(leaves.map { it.toHex() }))
-                    .put("offsets", offsets).put("lengths", lengths)
+                    .put("offsets", offsetsJson).put("lengths", lengthsJson)
             )
-            FuseRuntime._state.update { it.copy(lastTransfer = "FastCDC beaming ${chunks.size} chunks…") }
-            chunks.forEachIndexed { idx, bytes ->
-                while (synchronized(qLock) { qBulk.size > 128 }) delay(4)
-                val pkt = ByteBuffer.allocate(1 + idBytes.size + 4 + bytes.size).order(ByteOrder.BIG_ENDIAN)
-                    .put(idBytes.size.toByte()).put(idBytes).putInt(idx).put(bytes).array()
-                enqueue(FuseProtocol.LANE_BULK, pkt)
+            FuseRuntime._state.update { it.copy(lastTransfer = "FastCDC manifest sent (${leaves.size} chunks)…") }
+        }
+    }
+
+    private fun enqueueBulkChunks(id: String, indices: List<Int>) {
+        val offer = pendingOffers[id] ?: return
+        scope.launch {
+            if (!offer.txFile.exists()) return@launch
+            FuseRuntime._state.update { it.copy(lastTransfer = "FastCDC beaming ${indices.size}/${offer.offsets.size} chunks…") }
+            RandomAccessFile(offer.txFile, "r").use { raf ->
+                for (chunkIdx in indices) {
+                    if (chunkIdx !in offer.offsets.indices) continue
+                    val totalLen = offer.lengths[chunkIdx]
+                    val data = ByteArray(totalLen)
+                    raf.seek(offer.offsets[chunkIdx])
+                    raf.readFully(data)
+                    val fragCount = maxOf(1, (totalLen + BULK_FRAG_MAX - 1) / BULK_FRAG_MAX)
+                    for (fragIdx in 0 until fragCount) {
+                        while (synchronized(qLock) { qBulk.size > 160 }) delay(4)
+                        val fragOff = fragIdx * BULK_FRAG_MAX
+                        val fragLen = minOf(BULK_FRAG_MAX, totalLen - fragOff)
+                        val pkt = ByteBuffer.allocate(1 + offer.idBytes.size + 16 + fragLen)
+                            .order(ByteOrder.BIG_ENDIAN)
+                            .put(offer.idBytes.size.toByte())
+                            .put(offer.idBytes)
+                            .putInt(chunkIdx)
+                            .putShort(fragIdx.toShort())
+                            .putShort(fragCount.toShort())
+                            .putInt(totalLen)
+                            .putInt(fragOff)
+                            .put(data, fragOff, fragLen)
+                            .array()
+                        enqueue(FuseProtocol.LANE_BULK, pkt)
+                    }
+                }
             }
         }
     }
@@ -687,6 +848,8 @@ class FuseCoreService : Service() {
         videoDecoder.dispose()
         udpTransport.stop()
         bleServer.stop()
+        pendingOffers.values.forEach { it.txFile.delete() }
+        pendingOffers.clear()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         wakeLock = null; wifiLock = null
