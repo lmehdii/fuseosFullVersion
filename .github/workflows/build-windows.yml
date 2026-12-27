@@ -1,0 +1,31 @@
+name: Build FuseOS Windows
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish standalone FuseOS.Win.exe
+        run: |
+          dotnet publish fuseos-win/FuseOS.Win.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o dist-win
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FuseOS-Windows-exe
+          path: dist-win/FuseOS.Win.exe
