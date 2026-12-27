@@ -428,6 +428,38 @@ class FuseCoreService : Service() {
                     FuseRuntime._state.update { it.copy(lastClip = text) }
                 }
             }
+            "wfd:p2p_listen" -> {
+                val winName = obj.optString("name", pairedName)
+                val winMacsArr = obj.optJSONArray("macs")
+                val winMacs = if (winMacsArr == null) emptyList() else List(winMacsArr.length()) { winMacsArr.getString(it) }
+                val winUdp = obj.optInt("udpPort", FuseProtocol.UDP_DATA_PORT)
+                FuseRuntime._state.update { it.copy(statusText = "Scanning P2P for $winName…") }
+                wfdEngine.connectToWindowsP2p(
+                    winName = winName,
+                    winMacs = winMacs,
+                    onProgress = { msg -> FuseRuntime._state.update { it.copy(statusText = msg) } },
+                    onConnected = { isGo, goIp ->
+                        if (isGo) {
+                            FuseRuntime._state.update { it.copy(statusText = "P2P linked (GO $goIp) · awaiting PC UDP…") }
+                        } else {
+                            FuseRuntime._state.update { it.copy(statusText = "P2P linked ($goIp) · validating UDP…") }
+                            pathChallengeJob?.cancel()
+                            pathChallengeJob = scope.launch {
+                                val dst = InetSocketAddress(goIp, winUdp)
+                                repeat(25) {
+                                    if (wfdActive) return@launch
+                                    udpTransport.sendPathChallenge(dst)
+                                    delay(350L)
+                                }
+                            }
+                        }
+                    },
+                    onError = { err ->
+                        FuseRuntime._state.update { it.copy(statusText = err) }
+                        enqueueCtrl(JSONObject().put("kind", "wfd:p2p_failed").put("reason", err))
+                    }
+                )
+            }
             "wfd:req" -> {
                 val freq = obj.optInt("freqMhz", 5180).takeIf { it in FuseProtocol.NON_DFS_5GHZ_FREQS } ?: 5180
                 val cidHex = cid?.toHex().orEmpty()
@@ -451,7 +483,7 @@ class FuseCoreService : Service() {
                         )
                     },
                     onError = { err ->
-                        FuseRuntime._state.update { it.copy(statusText = "$err Asking PC to host WFD…") }
+                        FuseRuntime._state.update { it.copy(statusText = err) }
                         enqueueCtrl(JSONObject().put("kind", "wfd:go_failed").put("reason", err))
                     }
                 )
