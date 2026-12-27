@@ -1,25 +1,17 @@
 package com.fuseos.app
 
-import android.Manifest
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.net.wifi.WifiManager
-import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
-import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
 import android.os.Build
 import android.os.Looper
-import androidx.core.content.ContextCompat
+import android.provider.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,7 +26,9 @@ data class WfdGroupReady(
     val passphrase: String,
     val ownerIp: String,
     val ownerMac: String,
-    val freqMhz: Int
+    val freqMhz: Int,
+    val p2pDeviceName: String,
+    val p2pDeviceMac: String
 )
 
 @SuppressLint("MissingPermission")
@@ -49,7 +43,6 @@ class FuseWfdEngine(
     private val appContext = context.applicationContext
     private val mgr = appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private val wifiMgr = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-    private val locMgr = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
     private var channel: WifiP2pManager.Channel? = null
     private var activeService: WifiP2pDnsSdServiceInfo? = null
     private var activeOpJob: Job? = null
@@ -65,66 +58,12 @@ class FuseWfdEngine(
 
     private fun isWifiOn(): Boolean = wifiMgr?.isWifiEnabled != false
 
-    private fun isLocationOn(): Boolean {
-        val lm = locMgr ?: return true
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) lm.isLocationEnabled else true
-    }
-
-    private fun hasP2pPermissions(): String {
-        val parts = ArrayList<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) {
-                parts.add("NearbyWifi=DENIED")
-            }
-        }
-        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            parts.add("FineLocation=DENIED")
-        }
-        if (!isLocationOn()) parts.add("Location=OFF")
-        return parts.joinToString(" ")
-    }
-
-    private fun normalizeMac(mac: String): String =
-        mac.replace(":", "").replace("-", "").trim().uppercase()
-
-    private fun expandMacVariants(macs: List<String>): Set<String> {
-        val out = HashSet<String>()
-        for (raw in macs) {
-            val hex = normalizeMac(raw)
-            if (hex.length == 12) {
-                out.add(hex)
-                runCatching {
-                    val b0 = hex.substring(0, 2).toInt(16)
-                    out.add("%02X%s".format(b0 xor 0x02, hex.substring(2)))
-                }
-            }
-        }
-        return out
-    }
-
-    private fun peerMatches(peer: WifiP2pDevice, winName: String, macSet: Set<String>): Boolean {
-        val pMac = normalizeMac(peer.deviceAddress.orEmpty())
-        if (pMac.isNotEmpty() && pMac in macSet) return true
-        val pName = peer.deviceName.orEmpty().trim()
-        val wName = winName.trim()
-        if (pName.isNotEmpty() && wName.isNotEmpty() && (
-                pName.equals(wName, ignoreCase = true) ||
-                pName.contains(wName, ignoreCase = true) ||
-                wName.contains(pName, ignoreCase = true)
-            )
-        ) return true
-        return false
-    }
-
-    fun runP2pRendezvous(
-        winName: String,
-        winMacs: List<String>,
+    /** Creates a hidden Wi-Fi Direct GO and enables P2P find/listen so Windows connects directly. */
+    fun startGroupOwner(
         prefer2g: Boolean,
         preferredFreqMhz: Int?,
         cidHex: String,
-        onProgress: (String) -> Unit,
-        onConnected: (isGroupOwner: Boolean, goIp: String) -> Unit,
-        onGoReady: (WfdGroupReady) -> Unit,
+        onReady: (WfdGroupReady) -> Unit,
         onError: (String) -> Unit
     ) {
         val m = mgr ?: run { onError("Wi-Fi Direct unsupported."); return }
@@ -133,106 +72,40 @@ class FuseWfdEngine(
             return
         }
         val ch = ensureChannel() ?: run { onError("Wi-Fi Direct init failed."); return }
-        val macSet = expandMacVariants(winMacs)
+        val targetFreq = when {
+            prefer2g -> 2437
+            preferredFreqMhz != null &&
+                (preferredFreqMhz in FuseProtocol.NON_DFS_5GHZ_FREQS || preferredFreqMhz in 2412..2472) -> preferredFreqMhz
+            else -> 0
+        }
 
         activeOpJob?.cancel()
         activeOpJob = scope.launch(Dispatchers.Main) {
             clearP2pState(m, ch)
 
-            var peersReceiver: BroadcastReceiver? = null
-            val seenNames = LinkedHashSet<String>()
-            try {
-                var matchedPeer: WifiP2pDevice? = null
-
-                val filter = IntentFilter(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
-                peersReceiver = object : BroadcastReceiver() {
-                    override fun onReceive(ctx: Context?, intent: Intent?) {
-                        if (matchedPeer != null) return
-                        m.requestPeers(ch) { list ->
-                            for (p in list.deviceList) {
-                                seenNames.add("${p.deviceName}(${p.deviceAddress})")
-                                if (peerMatches(p, winName, macSet)) {
-                                    matchedPeer = p
-                                    break
-                                }
-                            }
-                        }
-                    }
-                }
-                ContextCompat.registerReceiver(appContext, peersReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-
-                val discRes = discoverPeersAsync(m, ch)
-                if (discRes == OP_SUCCESS) {
-                    onProgress("P2P quiet scan for $winName…")
-                    repeat(18) { tick ->
-                        if (matchedPeer != null) return@repeat
-                        if (tick % 2 == 0) {
-                            val list = requestPeersAsync(m, ch)
-                            if (list != null) {
-                                for (p in list.deviceList) {
-                                    seenNames.add("${p.deviceName}(${p.deviceAddress})")
-                                    if (peerMatches(p, winName, macSet)) {
-                                        matchedPeer = p
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                        if (matchedPeer == null) delay(350L)
-                    }
-                } else {
-                    val permDiag = hasP2pPermissions()
-                    onProgress("discoverPeers code=$discRes $permDiag · switching to GO…")
-                }
-
-                val target = matchedPeer
-                if (target != null) {
-                    onProgress("Found ${target.deviceName.ifBlank { target.deviceAddress }}, linking P2P…")
-                    val connRes = connectP2pPeerOnce(m, ch, target.deviceAddress, goIntent = 15)
-                    if (connRes == OP_SUCCESS) {
-                        repeat(32) {
-                            val info = requestConnectionInfoAsync(m, ch)
-                            val goIp = info?.groupOwnerAddress?.hostAddress
-                            if (info?.groupFormed == true && !goIp.isNullOrBlank()) {
-                                onConnected(info.isGroupOwner, goIp)
-                                return@launch
-                            }
-                            delay(250L)
-                        }
-                    }
-                }
-            } finally {
-                peersReceiver?.let { runCatching { appContext.unregisterReceiver(it) } }
-            }
-
-            val seenSummary = if (seenNames.isEmpty()) "none" else seenNames.joinToString(",")
-            onProgress("Scan saw [$seenSummary] -> creating hidden GO…")
-            clearP2pState(m, ch)
             val steps = when {
                 prefer2g -> listOf(3, 2)
-                (preferredFreqMhz ?: 0) > 0 -> listOf(0, 1, 3, 2)
+                targetFreq > 0 -> listOf(0, 1, 3, 2)
                 else -> listOf(1, 3, 2)
             }
             var lastReason = -1
             for (step in steps) {
                 for (attempt in 1..2) {
-                    val res = tryCreateGroupOnce(m, ch, preferredFreqMhz ?: 5180, step)
+                    val res = tryCreateGroupOnce(m, ch, if (targetFreq > 0) targetFreq else 5180, step)
                     if (res == OP_SUCCESS) {
                         registerDnsSd(m, ch, cidHex)
                         runCatching { m.discoverPeers(ch, null) }
                         delay(180L)
-                        pollGroup(m, ch, attempts = 12, usedFreq = preferredFreqMhz ?: 0, onGoReady, onError)
+                        pollGroup(m, ch, attempts = 12, usedFreq = targetFreq, onReady, onError)
                         return@launch
                     }
                     lastReason = res
-                    if (res == WifiP2pManager.BUSY && attempt == 1) delay(400L) else break
+                    if (res == WifiP2pManager.BUSY && attempt == 1) delay(450L) else break
                 }
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) break
                 delay(250L)
             }
-
-            val permDiag = hasP2pPermissions()
-            onError("P2P rendezvous failed (code $lastReason). $permDiag".trim())
+            onError("Wi-Fi Direct GO failed (code $lastReason).")
         }
     }
 
@@ -252,43 +125,16 @@ class FuseWfdEngine(
         }
     }
 
-    private suspend fun discoverPeersAsync(m: WifiP2pManager, ch: WifiP2pManager.Channel): Int =
-        withTimeoutOrNull(3000L) {
+    private suspend fun getOwnP2pDeviceAsync(m: WifiP2pManager, ch: WifiP2pManager.Channel): WifiP2pDevice? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return withTimeoutOrNull(1000L) {
             suspendCancellableCoroutine { cont ->
-                m.discoverPeers(ch, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() { if (cont.isActive) cont.resume(OP_SUCCESS) }
-                    override fun onFailure(reason: Int) { if (cont.isActive) cont.resume(reason) }
-                })
-            }
-        } ?: WifiP2pManager.BUSY
-
-    private suspend fun connectP2pPeerOnce(
-        m: WifiP2pManager,
-        ch: WifiP2pManager.Channel,
-        peerAddr: String,
-        goIntent: Int
-    ): Int = withTimeoutOrNull(5000L) {
-        suspendCancellableCoroutine { cont ->
-            val cfg = WifiP2pConfig().apply {
-                deviceAddress = peerAddr
-                wps.setup = WpsInfo.PBC
-                groupOwnerIntent = goIntent
-            }
-            m.connect(ch, cfg, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() { if (cont.isActive) cont.resume(OP_SUCCESS) }
-                override fun onFailure(reason: Int) { if (cont.isActive) cont.resume(reason) }
-            })
-        }
-    } ?: WifiP2pManager.BUSY
-
-    private suspend fun requestPeersAsync(m: WifiP2pManager, ch: WifiP2pManager.Channel): WifiP2pDeviceList? =
-        withTimeoutOrNull(1200L) {
-            suspendCancellableCoroutine { cont ->
-                m.requestPeers(ch) { peers ->
-                    if (cont.isActive) cont.resume(peers)
+                m.requestDeviceInfo(ch) { dev ->
+                    if (cont.isActive) cont.resume(dev)
                 }
             }
         }
+    }
 
     private suspend fun cancelConnectAsync(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
         withTimeoutOrNull(1200L) {
@@ -383,10 +229,15 @@ class FuseWfdEngine(
             val group = requestGroupInfoAsync(m, ch)
             if (group != null && !group.networkName.isNullOrBlank() && !group.passphrase.isNullOrBlank()) {
                 val info = requestConnectionInfoAsync(m, ch)
+                val dev = getOwnP2pDeviceAsync(m, ch)
                 val ip = info?.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
                 val freq = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) group.frequency else usedFreq
-                val mac = group.owner?.deviceAddress.orEmpty()
-                onReady(WfdGroupReady(group.networkName, group.passphrase, ip, mac, freq))
+                val ownerMac = group.owner?.deviceAddress.orEmpty().let { if (it == "02:00:00:00:00:00") "" else it }
+                val p2pMac = dev?.deviceAddress.orEmpty().let { if (it == "02:00:00:00:00:00") "" else it }
+                val p2pName = dev?.deviceName?.takeIf { it.isNotBlank() }
+                    ?: runCatching { Settings.Global.getString(appContext.contentResolver, "device_name") }.getOrNull()
+                    ?: Build.MODEL.orEmpty()
+                onReady(WfdGroupReady(group.networkName, group.passphrase, ip, ownerMac, freq, p2pName, p2pMac))
                 return
             }
             delay(180L)
