@@ -1,8 +1,12 @@
 package com.fuseos.app
 
 import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -57,14 +61,48 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
+    private val hasFineLoc = mutableStateOf(false)
+
+    private fun refreshPermState() {
+        hasFineLoc.value = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermState()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        refreshPermState()
+
         setContent {
             val state by FuseRuntime.state.collectAsState()
+            val fineGranted by hasFineLoc
+            val reqList = remember {
+                buildList {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                        add(Manifest.permission.BLUETOOTH_CONNECT)
+                        add(Manifest.permission.BLUETOOTH_SCAN)
+                    }
+                    add(Manifest.permission.ACCESS_FINE_LOCATION)
+                    add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                        add(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }.distinct().toTypedArray()
+            }
             val perms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                refreshPermState()
                 FuseCoreService.start(this)
             }
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -72,19 +110,7 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(Unit) {
-                val req = buildList {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        add(Manifest.permission.BLUETOOTH_ADVERTISE)
-                        add(Manifest.permission.BLUETOOTH_CONNECT)
-                        add(Manifest.permission.BLUETOOTH_SCAN)
-                    }
-                    add(Manifest.permission.ACCESS_FINE_LOCATION)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        add(Manifest.permission.NEARBY_WIFI_DEVICES)
-                        add(Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                }.distinct().toTypedArray()
-                perms.launch(req)
+                perms.launch(reqList)
             }
 
             MaterialTheme(
@@ -97,6 +123,22 @@ class MainActivity : ComponentActivity() {
             ) {
                 FuseV3Screen(
                     state = state,
+                    fineLocationGranted = fineGranted,
+                    onRequestLocation = {
+                        if (shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                            perms.launch(reqList)
+                        } else {
+                            perms.launch(reqList)
+                            if (!hasFineLoc.value) {
+                                startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", packageName, null)
+                                    )
+                                )
+                            }
+                        }
+                    },
                     onToggleService = {
                         if (state.serviceRunning) FuseCoreService.stop(this) else FuseCoreService.start(this)
                     },
@@ -120,6 +162,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun FuseV3Screen(
     state: FuseUiState,
+    fineLocationGranted: Boolean,
+    onRequestLocation: () -> Unit,
     onToggleService: () -> Unit,
     onApprovePair: () -> Unit,
     onUnpair: () -> Unit,
@@ -160,6 +204,20 @@ private fun FuseV3Screen(
                         fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
                         color = if (state.wfdLive) Color(0xFF38BDF8) else if (state.bleLive) Color(0xFF34D399) else Color(0xFFCBD5E1)
                     )
+                }
+            }
+
+            if (!fineLocationGranted) {
+                Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFF451A03), border = BorderStroke(1.dp, Color(0xFFF59E0B))) {
+                    Row(Modifier.fillMaxWidth().padding(10.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                        Text(
+                            "Grant Location permission for Wi-Fi Direct P2P discovery",
+                            fontSize = 11.sp, color = Color(0xFFFDE68A), modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onRequestLocation) {
+                            Text("Grant", color = Color(0xFFFBBF24), fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
 
