@@ -225,7 +225,7 @@ class FuseCoreService : Service() {
             return START_NOT_STICKY
         }
         prefs.edit().putBoolean("tile_active", true).apply()
-        startFgNotification("Pure BLE + concurrent 5 GHz WFD ready")
+        startFgNotification("Pure BLE + concurrent WFD ready")
         acquireLocks()
         startRadios()
         return START_STICKY
@@ -284,9 +284,8 @@ class FuseCoreService : Service() {
         wfdActive = true
         pathChallengeJob?.cancel()
         pathChallengeJob = null
-        // RTL8821CE coexistence: stop BLE advertising to avoid single-antenna 2.4/5 GHz contention.
         bleServer.pauseAdvertisingForPta()
-        startFgNotification("5 GHz Wi-Fi Direct UDP+FEC live (${addr.address.hostAddress})")
+        startFgNotification("Wi-Fi Direct UDP+FEC live (${addr.address.hostAddress})")
         FuseRuntime._state.update {
             it.copy(
                 wfdLive = true,
@@ -432,11 +431,15 @@ class FuseCoreService : Service() {
                 val winName = obj.optString("name", pairedName)
                 val winMacsArr = obj.optJSONArray("macs")
                 val winMacs = if (winMacsArr == null) emptyList() else List(winMacsArr.length()) { winMacsArr.getString(it) }
+                val fbSsid = obj.optString("ssid", "")
+                val fbPass = obj.optString("pass", "")
                 val winUdp = obj.optInt("udpPort", FuseProtocol.UDP_DATA_PORT)
                 FuseRuntime._state.update { it.copy(statusText = "Scanning P2P for $winName…") }
                 wfdEngine.connectToWindowsP2p(
                     winName = winName,
                     winMacs = winMacs,
+                    fallbackSsid = fbSsid,
+                    fallbackPass = fbPass,
                     onProgress = { msg -> FuseRuntime._state.update { it.copy(statusText = msg) } },
                     onConnected = { isGo, goIp ->
                         if (isGo) {
@@ -461,9 +464,10 @@ class FuseCoreService : Service() {
                 )
             }
             "wfd:req" -> {
-                val freq = obj.optInt("freqMhz", 5180).takeIf { it in FuseProtocol.NON_DFS_5GHZ_FREQS } ?: 5180
+                val rawFreq = obj.optInt("freqMhz", 0)
+                val freq = if (rawFreq in FuseProtocol.NON_DFS_5GHZ_FREQS || rawFreq in 2412..2472) rawFreq else null
                 val cidHex = cid?.toHex().orEmpty()
-                FuseRuntime._state.update { it.copy(statusText = "Raising concurrent non-DFS 5 GHz WFD ($freq MHz)…") }
+                FuseRuntime._state.update { it.copy(statusText = "Raising concurrent WFD (${freq ?: 0} MHz)…") }
                 wfdEngine.startGroupOwner(
                     preferredFreqMhz = freq,
                     cidHex = cidHex,
@@ -486,27 +490,6 @@ class FuseCoreService : Service() {
                         FuseRuntime._state.update { it.copy(statusText = err) }
                         enqueueCtrl(JSONObject().put("kind", "wfd:go_failed").put("reason", err))
                     }
-                )
-            }
-            "wfd:connect_to_win" -> {
-                val ssid = obj.optString("ssid")
-                val pass = obj.optString("pass")
-                val winUdp = obj.optInt("udpPort", FuseProtocol.UDP_DATA_PORT)
-                FuseRuntime._state.update { it.copy(statusText = "Joining Windows WFD virtual adapter…") }
-                wfdEngine.connectToWindowsGo(
-                    ssid, pass,
-                    onConnected = { goIp ->
-                        pathChallengeJob?.cancel()
-                        pathChallengeJob = scope.launch {
-                            val dst = InetSocketAddress(goIp, winUdp)
-                            repeat(20) {
-                                if (wfdActive) return@launch
-                                udpTransport.sendPathChallenge(dst)
-                                delay(350L)
-                            }
-                        }
-                    },
-                    onError = { err -> FuseRuntime._state.update { it.copy(statusText = err) } }
                 )
             }
             "wfd:stop" -> closeWfd()
