@@ -10,7 +10,7 @@ class FuseLedbat(
     private val baseBuckets = DoubleArray(12) { Double.POSITIVE_INFINITY }
     private var bucketIdx = 0
     private var lastRollMs = System.currentTimeMillis()
-    private var cwnd: Double = (32 * mss).toDouble()
+    private var cwnd: Double = (64 * mss).toDouble()
     private var bytesInFlight: Long = 0L
     private var lastSendMs: Long = 0L
     private var lastAckMs: Long = 0L
@@ -63,13 +63,13 @@ class FuseLedbat(
     fun onLoss(bytesLost: Int) {
         bytesInFlight = (bytesInFlight - bytesLost).coerceAtLeast(0L)
         if (bytesInFlight == 0L) lastAckMs = 0L
-        cwnd = (cwnd * 0.5).coerceAtLeast(minCwnd)
+        cwnd = (cwnd * 0.65).coerceAtLeast(minCwnd)
         lossEwma = (lossEwma * 0.85) + 0.15
     }
 
     @Synchronized
     fun decayStaleInFlight(nowMs: Long = System.currentTimeMillis()) {
-        if (bytesInFlight > 0L && lastAckMs > 0L && (nowMs - lastAckMs) > 500L && (nowMs - lastSendMs) > 250L) {
+        if (bytesInFlight > 0L && lastAckMs > 0L && (nowMs - lastAckMs) > 1500L && (nowMs - lastSendMs) > 500L) {
             onLoss(bytesInFlight.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
             bytesInFlight = 0L
             lastAckMs = 0L
@@ -84,10 +84,9 @@ class FuseLedbat(
     }
 
     fun recommendedParity(k: Int): Int = when {
-        lossEwma < 0.002 -> 1
-        lossEwma < 0.02 -> minOf(k, 2)
-        lossEwma < 0.06 -> minOf(k, 4)
-        lossEwma < 0.12 -> minOf(k, 6)
-        else -> minOf(k, 8)
+        lossEwma < 0.005 -> 1
+        lossEwma < 0.04 -> minOf(k, 2)
+        lossEwma < 0.10 -> minOf(k, 3)
+        else -> minOf(k, 4)
     }
 }
