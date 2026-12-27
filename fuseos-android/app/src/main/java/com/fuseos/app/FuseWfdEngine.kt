@@ -285,7 +285,7 @@ class FuseWfdEngine(
                 } ?: WifiP2pManager.BUSY
 
                 if (res == OP_SUCCESS) {
-                    repeat(24) {
+                    repeat(60) {
                         val info = requestConnectionInfoAsync(m, ch)
                         val goIp = info?.groupOwnerAddress?.hostAddress
                         if (info?.groupFormed == true && !goIp.isNullOrBlank()) {
