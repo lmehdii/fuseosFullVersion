@@ -543,7 +543,7 @@ class FuseCoreService : Service() {
         if (fragCount < 1 || fragIdx >= fragCount || totalLen != rec.lengths[chunkIdx]) return
         if (fragOff < 0 || fragOff + fragData.size > totalLen) return
 
-        val assembledChunk: ByteArray? = synchronized(rec) {
+        val assembledChunk: ByteArray = synchronized(rec) {
             if (rec.received.get(chunkIdx)) return@synchronized null
             val asm = rec.assembling.getOrPut(chunkIdx) { ChunkAssembly(ByteArray(totalLen), fragCount) }
             if (asm.fragCount != fragCount || asm.buf.size != totalLen) return@synchronized null
