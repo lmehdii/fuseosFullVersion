@@ -40,6 +40,10 @@ class FuseWfdEngine(
     context: Context,
     private val scope: CoroutineScope
 ) {
+    private companion object {
+        const val OP_SUCCESS = -1
+    }
+
     private val appContext = context.applicationContext
     private val mgr = appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private val wifiMgr = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -91,7 +95,7 @@ class FuseWfdEngine(
                 val maxTriesForStep = 2
                 for (attempt in 1..maxTriesForStep) {
                     val result = tryCreateGroupOnce(m, ch, targetFreq, step)
-                    if (result == null) {
+                    if (result == OP_SUCCESS) {
                         registerDnsSd(m, ch, cidHex)
                         delay(150L)
                         pollGroup(m, ch, attempts = 12, usedFreq = targetFreq, onReady, onError)
@@ -178,11 +182,11 @@ class FuseWfdEngine(
         ch: WifiP2pManager.Channel,
         targetFreq: Int,
         step: Int
-    ): Int? = withTimeoutOrNull(4500L) {
+    ): Int = withTimeoutOrNull(4500L) {
         suspendCancellableCoroutine { cont ->
             val listener = object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    if (cont.isActive) cont.resume(null)
+                    if (cont.isActive) cont.resume(OP_SUCCESS)
                 }
                 override fun onFailure(reason: Int) {
                     if (cont.isActive) cont.resume(reason)
@@ -263,7 +267,7 @@ class FuseWfdEngine(
                 val res = withTimeoutOrNull(5000L) {
                     suspendCancellableCoroutine { cont ->
                         val listener = object : WifiP2pManager.ActionListener {
-                            override fun onSuccess() { if (cont.isActive) cont.resume(null) }
+                            override fun onSuccess() { if (cont.isActive) cont.resume(OP_SUCCESS) }
                             override fun onFailure(reason: Int) { if (cont.isActive) cont.resume(reason) }
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -280,7 +284,7 @@ class FuseWfdEngine(
                     }
                 } ?: WifiP2pManager.BUSY
 
-                if (res == null) {
+                if (res == OP_SUCCESS) {
                     repeat(24) {
                         val info = requestConnectionInfoAsync(m, ch)
                         val goIp = info?.groupOwnerAddress?.hostAddress
