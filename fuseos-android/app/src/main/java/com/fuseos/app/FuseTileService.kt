@@ -4,7 +4,6 @@ import android.app.PendingIntent
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import android.service.quicksettings.Tile
@@ -23,9 +22,8 @@ class FuseTileService : TileService() {
         val next = !prefs.getBoolean("tile_active", false)
         if (next) {
             val btOn = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.isEnabled == true
-            val wifiOn = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled == true
-            if (!btOn || !wifiOn) {
-                openPanel(if (!btOn) Settings.ACTION_BLUETOOTH_SETTINGS else Settings.Panel.ACTION_WIFI)
+            if (!btOn) {
+                openPanel(Settings.ACTION_BLUETOOTH_SETTINGS)
                 refreshTile(false)
                 return
             }
