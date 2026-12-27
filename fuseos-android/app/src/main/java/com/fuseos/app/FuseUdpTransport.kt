@@ -62,8 +62,7 @@ class FuseUdpTransport(
                 if (opened.lane == FuseProtocol.LANE_PATH) {
                     handlePathFrame(opened.payload, sender)
                 } else {
-                    if (activePeer == null) activePeer = sender
-                    else if (sender != activePeer) sendPathChallenge(sender)
+                    if (activePeer == null || sender != activePeer) sendPathChallenge(sender)
                     onOpenedFrame(opened, sender)
                 }
             }
@@ -91,6 +90,7 @@ class FuseUdpTransport(
     }
 
     fun sendPathChallenge(candidate: InetSocketAddress) {
+        if (pendingChallenges.size > 64) pendingChallenges.clear()
         val token = FuseCrypto.randBytes(8)
         pendingChallenges[token.joinToString("") { "%02x".format(it) }] = candidate
         sendTo(candidate, FuseProtocol.LANE_PATH, byteArrayOf(0x10) + token)
