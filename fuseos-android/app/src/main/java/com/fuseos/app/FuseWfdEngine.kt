@@ -1,10 +1,12 @@
 package com.fuseos.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
@@ -37,8 +39,6 @@ data class WfdGroupReady(
 
 /**
  * Pure Peer-to-Peer Wi-Fi Direct engine (zero normal router dependency, zero visible Hotspot toggle).
- * Primary mode: Windows advertises as a standard negotiable P2P peer; Android runs discoverPeers()
- * and initiates PBC connect() -> zero user prompts on Android AND zero user prompts on Windows.
  */
 @SuppressLint("MissingPermission")
 class FuseWfdEngine(
@@ -73,6 +73,10 @@ class FuseWfdEngine(
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) lm.isLocationEnabled else true
     }
 
+    private fun hasFineLocation(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
     private fun normalizeMac(mac: String): String =
         mac.replace(":", "").replace("-", "").trim().uppercase()
 
@@ -91,28 +95,36 @@ class FuseWfdEngine(
         return out
     }
 
-    private fun peerMatches(peer: WifiP2pDevice, winName: String, macSet: Set<String>): Boolean {
+    private fun peerMatches(
+        peer: WifiP2pDevice,
+        winName: String,
+        fallbackSsid: String,
+        macSet: Set<String>
+    ): Boolean {
         val pMac = normalizeMac(peer.deviceAddress.orEmpty())
         if (pMac.isNotEmpty() && pMac in macSet) return true
         val pName = peer.deviceName.orEmpty().trim()
+        if (pName.isEmpty()) return false
+        if (pName.contains("DIRECT-FS-", ignoreCase = true)) return true
+        if (fallbackSsid.isNotBlank() && pName.contains(fallbackSsid, ignoreCase = true)) return true
         val wName = winName.trim()
-        if (pName.isNotEmpty() && wName.isNotEmpty()) {
-            if (pName.equals(wName, ignoreCase = true) ||
+        if (wName.isNotEmpty() && (
+                pName.equals(wName, ignoreCase = true) ||
                 pName.contains(wName, ignoreCase = true) ||
                 wName.contains(pName, ignoreCase = true)
-            ) return true
-        }
+            )
+        ) return true
         return false
     }
 
     /**
-     * Best-path WFD: discovers Windows' P2P advertisement and initiates P2P PBC connection.
-     * Android initiating connect() avoids any Android "Accept invitation" popup, and Windows
-     * WiFiDirectConnectionListener accepts silently in code.
+     * Discovers Windows' active P2P advertisement (PBC first, with SSID/passphrase fallback).
      */
     fun connectToWindowsP2p(
         winName: String,
         winMacs: List<String>,
+        fallbackSsid: String = "",
+        fallbackPass: String = "",
         onProgress: (String) -> Unit,
         onConnected: (isGroupOwner: Boolean, goIp: String) -> Unit,
         onError: (String) -> Unit
@@ -141,7 +153,7 @@ class FuseWfdEngine(
                         m.requestPeers(ch) { list ->
                             for (p in list.deviceList) {
                                 seenNames.add("${p.deviceName}(${p.deviceAddress})")
-                                if (peerMatches(p, winName, macSet)) {
+                                if (peerMatches(p, winName, fallbackSsid, macSet)) {
                                     matchedPeer = p
                                     break
                                 }
@@ -152,64 +164,91 @@ class FuseWfdEngine(
                 ContextCompat.registerReceiver(appContext, peersReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
 
                 val discRes = discoverPeersAsync(m, ch)
-                if (discRes != OP_SUCCESS) {
-                    val hint = buildString {
-                        append("P2P discovery failed (code $discRes).")
-                        if (!isLocationOn()) append(" Enable Location.")
-                    }
-                    onError(hint)
-                    return@launch
-                }
-
-                onProgress("Scanning P2P for $winName…")
-                repeat(28) { tick ->
-                    if (matchedPeer != null) return@repeat
-                    if (tick % 2 == 0) {
-                        val list = requestPeersAsync(m, ch)
-                        if (list != null) {
-                            for (p in list.deviceList) {
-                                seenNames.add("${p.deviceName}(${p.deviceAddress})")
-                                if (peerMatches(p, winName, macSet)) {
-                                    matchedPeer = p
-                                    break
+                if (discRes == OP_SUCCESS) {
+                    onProgress("Scanning P2P for $winName…")
+                    repeat(20) { tick ->
+                        if (matchedPeer != null) return@repeat
+                        if (tick % 2 == 0) {
+                            val list = requestPeersAsync(m, ch)
+                            if (list != null) {
+                                for (p in list.deviceList) {
+                                    seenNames.add("${p.deviceName}(${p.deviceAddress})")
+                                    if (peerMatches(p, winName, fallbackSsid, macSet)) {
+                                        matchedPeer = p
+                                        break
+                                    }
                                 }
                             }
                         }
+                        if (matchedPeer == null) delay(350L)
                     }
-                    if (matchedPeer == null) delay(350L)
                 }
 
                 val target = matchedPeer
-                if (target == null) {
-                    val seenSummary = if (seenNames.isEmpty()) "none" else seenNames.joinToString(", ")
-                    onError("Windows P2P peer '$winName' not found (saw: $seenSummary).")
-                    return@launch
-                }
-
-                onProgress("Found ${target.deviceName.ifBlank { target.deviceAddress }}, linking P2P…")
-                val connRes = connectP2pPeerOnce(m, ch, target.deviceAddress, goIntent = 15)
-                if (connRes != OP_SUCCESS) {
-                    onError("P2P connect failed (code $connRes).")
-                    return@launch
-                }
-
-                repeat(45) {
-                    val info = requestConnectionInfoAsync(m, ch)
-                    val goIp = info?.groupOwnerAddress?.hostAddress
-                    if (info?.groupFormed == true && !goIp.isNullOrBlank()) {
-                        onConnected(info.isGroupOwner, goIp)
-                        return@launch
+                if (target != null) {
+                    onProgress("Found ${target.deviceName.ifBlank { target.deviceAddress }}, linking P2P…")
+                    val connRes = connectP2pPeerOnce(m, ch, target.deviceAddress, goIntent = 0)
+                    if (connRes == OP_SUCCESS) {
+                        repeat(40) {
+                            val info = requestConnectionInfoAsync(m, ch)
+                            val goIp = info?.groupOwnerAddress?.hostAddress
+                            if (info?.groupFormed == true && !goIp.isNullOrBlank()) {
+                                onConnected(info.isGroupOwner, goIp)
+                                return@launch
+                            }
+                            delay(250L)
+                        }
                     }
-                    delay(250L)
                 }
-                onError("Timed out waiting for P2P group IP.")
+
+                // Fallback: join Windows' Autonomous GO directly by SSID + passphrase if available.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    fallbackSsid.isNotBlank() && fallbackPass.isNotBlank()
+                ) {
+                    runCatching { m.stopPeerDiscovery(ch, null) }
+                    delay(150L)
+                    onProgress("Joining $fallbackSsid directly…")
+                    val directRes = withTimeoutOrNull(5000L) {
+                        suspendCancellableCoroutine { cont ->
+                            val cfg = WifiP2pConfig.Builder()
+                                .setNetworkName(fallbackSsid)
+                                .setPassphrase(fallbackPass)
+                                .enablePersistentMode(false)
+                                .build()
+                            m.connect(ch, cfg, object : WifiP2pManager.ActionListener {
+                                override fun onSuccess() { if (cont.isActive) cont.resume(OP_SUCCESS) }
+                                override fun onFailure(reason: Int) { if (cont.isActive) cont.resume(reason) }
+                            })
+                        }
+                    } ?: WifiP2pManager.BUSY
+
+                    if (directRes == OP_SUCCESS) {
+                        repeat(48) {
+                            val info = requestConnectionInfoAsync(m, ch)
+                            val goIp = info?.groupOwnerAddress?.hostAddress
+                            if (info?.groupFormed == true && !goIp.isNullOrBlank()) {
+                                onConnected(info.isGroupOwner, goIp)
+                                return@launch
+                            }
+                            delay(250L)
+                        }
+                    }
+                }
+
+                val seenSummary = if (seenNames.isEmpty()) "none" else seenNames.joinToString(", ")
+                val diag = buildString {
+                    append("P2P peer '$winName' not found (saw: $seenSummary).")
+                    if (!isLocationOn()) append(" Location=OFF.")
+                    if (!hasFineLocation()) append(" FineLocation=DENIED.")
+                }
+                onError(diag)
             } finally {
                 peersReceiver?.let { runCatching { appContext.unregisterReceiver(it) } }
             }
         }
     }
 
-    /** Fallback: creates a concurrent hidden non-DFS 5 GHz Wi-Fi Direct Group Owner on p2p0. */
+    /** Fallback: creates a concurrent hidden Wi-Fi Direct Group Owner on p2p0 matching PC's band/channel. */
     fun startGroupOwner(
         preferredFreqMhz: Int?,
         cidHex: String,
@@ -223,21 +262,25 @@ class FuseWfdEngine(
         }
         val ch = ensureChannel() ?: run { onError("Wi-Fi Direct init failed."); return }
         val targetFreq = when {
-            preferredFreqMhz != null && preferredFreqMhz in FuseProtocol.NON_DFS_5GHZ_FREQS -> preferredFreqMhz
-            else -> 5180
+            preferredFreqMhz != null &&
+                (preferredFreqMhz in FuseProtocol.NON_DFS_5GHZ_FREQS || preferredFreqMhz in 2412..2472) -> preferredFreqMhz
+            else -> 0
         }
 
         activeOpJob?.cancel()
         activeOpJob = scope.launch(Dispatchers.Main) {
             clearP2pState(m, ch)
 
+            val steps = if (targetFreq > 0) listOf(0, 2) else listOf(2)
             var lastReason = -1
-            for (step in 0..2) {
+            for (step in steps) {
                 for (attempt in 1..2) {
                     val result = tryCreateGroupOnce(m, ch, targetFreq, step)
                     if (result == OP_SUCCESS) {
                         registerDnsSd(m, ch, cidHex)
-                        delay(150L)
+                        // Enter P2P find/listen briefly so Windows AssociationEndpoint discovery hears us.
+                        runCatching { m.discoverPeers(ch, null) }
+                        delay(180L)
                         pollGroup(m, ch, attempts = 12, usedFreq = targetFreq, onReady, onError)
                         return@launch
                     }
@@ -412,65 +455,6 @@ class FuseWfdEngine(
             delay(180L)
         }
         onError("Timed out reading WFD group info.")
-    }
-
-    fun connectToWindowsGo(
-        ssid: String,
-        passphrase: String,
-        onConnected: (goIp: String) -> Unit,
-        onError: (String) -> Unit
-    ) {
-        val m = mgr ?: run { onError("Wi-Fi Direct unsupported."); return }
-        if (!isWifiOn()) {
-            onError("Enable Wi-Fi on Android to join Windows WFD.")
-            return
-        }
-        val ch = ensureChannel() ?: run { onError("Wi-Fi Direct init failed."); return }
-
-        activeOpJob?.cancel()
-        activeOpJob = scope.launch(Dispatchers.Main) {
-            clearP2pState(m, ch)
-
-            var lastReason = -1
-            for (attempt in 1..2) {
-                val res = withTimeoutOrNull(5000L) {
-                    suspendCancellableCoroutine { cont ->
-                        val listener = object : WifiP2pManager.ActionListener {
-                            override fun onSuccess() { if (cont.isActive) cont.resume(OP_SUCCESS) }
-                            override fun onFailure(reason: Int) { if (cont.isActive) cont.resume(reason) }
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            val cfg = WifiP2pConfig.Builder()
-                                .setNetworkName(ssid)
-                                .setPassphrase(passphrase)
-                                .enablePersistentMode(false)
-                                .build()
-                            m.connect(ch, cfg, listener)
-                        } else {
-                            val cfg = WifiP2pConfig().apply { wps.setup = WpsInfo.PBC }
-                            m.connect(ch, cfg, listener)
-                        }
-                    }
-                } ?: WifiP2pManager.BUSY
-
-                if (res == OP_SUCCESS) {
-                    repeat(60) {
-                        val info = requestConnectionInfoAsync(m, ch)
-                        val goIp = info?.groupOwnerAddress?.hostAddress
-                        if (info?.groupFormed == true && !goIp.isNullOrBlank()) {
-                            onConnected(goIp)
-                            return@launch
-                        }
-                        delay(250L)
-                    }
-                    onError("Timed out joining Windows WFD GO.")
-                    return@launch
-                }
-                lastReason = res
-                if (res == WifiP2pManager.BUSY && attempt == 1) delay(450L) else break
-            }
-            onError("WFD join failed (code $lastReason).")
-        }
     }
 
     fun teardown() {
