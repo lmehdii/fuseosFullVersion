@@ -12,6 +12,8 @@ class FuseLedbat(
     private var lastRollMs = System.currentTimeMillis()
     private var cwnd: Double = (32 * mss).toDouble()
     private var bytesInFlight: Long = 0L
+    private var lastSendMs: Long = 0L
+    private var lastAckMs: Long = 0L
 
     @Volatile var lossEwma: Double = 0.0
         private set
@@ -21,12 +23,22 @@ class FuseLedbat(
         private set
 
     @Synchronized fun currentCwndBytes(): Int = cwnd.toInt().coerceIn(minCwnd.toInt(), maxCwnd.toInt())
-    @Synchronized fun canSend(bytes: Int): Boolean = (bytesInFlight + bytes) <= currentCwndBytes()
-    @Synchronized fun onSend(bytes: Int) { bytesInFlight += bytes }
+
+    @Synchronized
+    fun canSend(bytes: Int): Boolean = bytesInFlight <= 0L || (bytesInFlight + bytes) <= currentCwndBytes()
+
+    @Synchronized
+    fun onSend(bytes: Int) {
+        bytesInFlight += bytes
+        val now = System.currentTimeMillis()
+        lastSendMs = now
+        if (lastAckMs == 0L) lastAckMs = now
+    }
 
     @Synchronized
     fun onAck(bytesAcked: Int, remoteRxMs: Int, echoTxMs: Int, nowMs: Long = System.currentTimeMillis()) {
         bytesInFlight = (bytesInFlight - bytesAcked).coerceAtLeast(0L)
+        lastAckMs = if (bytesInFlight == 0L) 0L else nowMs
         val owdMs = (remoteRxMs - echoTxMs).toDouble()
         if (nowMs - lastRollMs >= 10_000L) {
             bucketIdx = (bucketIdx + 1) % baseBuckets.size
@@ -50,8 +62,25 @@ class FuseLedbat(
     @Synchronized
     fun onLoss(bytesLost: Int) {
         bytesInFlight = (bytesInFlight - bytesLost).coerceAtLeast(0L)
+        if (bytesInFlight == 0L) lastAckMs = 0L
         cwnd = (cwnd * 0.5).coerceAtLeast(minCwnd)
         lossEwma = (lossEwma * 0.85) + 0.15
+    }
+
+    @Synchronized
+    fun decayStaleInFlight(nowMs: Long = System.currentTimeMillis()) {
+        if (bytesInFlight > 0L && lastAckMs > 0L && (nowMs - lastAckMs) > 500L && (nowMs - lastSendMs) > 250L) {
+            onLoss(bytesInFlight.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            bytesInFlight = 0L
+            lastAckMs = 0L
+        }
+    }
+
+    @Synchronized
+    fun resetFlight() {
+        bytesInFlight = 0L
+        lastSendMs = 0L
+        lastAckMs = 0L
     }
 
     fun recommendedParity(k: Int): Int = when {
