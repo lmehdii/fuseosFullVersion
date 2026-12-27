@@ -17,6 +17,7 @@ class FuseVideoDecoder(
     private var currentSurface: Surface? = null
     private var currentMime = "video/avc"
     private var lastFrameId = -1L
+    private var awaitingKeyFrame = true
     @Volatile private var lastIdrReqMs = 0L
 
     private class Reasm(val id: Long, val flags: Int, val total: Int) {
@@ -41,7 +42,7 @@ class FuseVideoDecoder(
 
     private fun requestIdrThrottled() {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastIdrReqMs >= 2000L) {
+        if (now - lastIdrReqMs >= 1000L) {
             lastIdrReqMs = now
             onRequestIdr()
         }
@@ -61,11 +62,12 @@ class FuseVideoDecoder(
 
     private fun initCodecLocked(mime: String, w: Int, h: Int, surface: Surface) {
         releaseLocked()
+        awaitingKeyFrame = true
         val lowLatencyOk = runCatching {
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, 60)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
@@ -81,7 +83,7 @@ class FuseVideoDecoder(
         if (!lowLatencyOk) {
             runCatching {
                 val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
                 }
                 val dec = MediaCodec.createDecoderByType(mime)
                 dec.configure(fmt, surface, null, 0)
@@ -95,6 +97,14 @@ class FuseVideoDecoder(
         }
     }
 
+    /** Direct TCP video path: 1 complete Access Unit (SPS+PPS+IDR or P-frame), zero packet reassembly. */
+    fun feedFullAccessUnit(flags: Int, annexB: ByteArray) {
+        if (annexB.isEmpty()) return
+        rxPackets.incrementAndGet()
+        decodeAccessUnit(flags, annexB)
+    }
+
+    /** Legacy UDP video path. */
     fun feedLane2Packet(p: ByteArray) {
         if (p.size < 11) return
         rxPackets.incrementAndGet()
@@ -140,8 +150,15 @@ class FuseVideoDecoder(
             }
             if (codec == null || mime != currentMime) initCodecLocked(mime, videoWidth, videoHeight, surface)
             val dec = codec ?: return
+            if (awaitingKeyFrame) {
+                if (!isKey) {
+                    requestIdrThrottled()
+                    return
+                }
+                awaitingKeyFrame = false
+            }
             runCatching {
-                val inIdx = dec.dequeueInputBuffer(8_000L)
+                val inIdx = dec.dequeueInputBuffer(15_000L)
                 if (inIdx >= 0) {
                     val buf = dec.getInputBuffer(inIdx) ?: return@runCatching
                     if (annexB.size > buf.capacity()) {
@@ -171,6 +188,7 @@ class FuseVideoDecoder(
                 }
             }.onFailure { err ->
                 reportError("Decode err: ${err.message}")
+                awaitingKeyFrame = true
                 requestIdrThrottled()
             }
         }
@@ -179,7 +197,7 @@ class FuseVideoDecoder(
     private fun releaseLocked() {
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
-        codec = null; active = null; lastFrameId = -1L
+        codec = null; active = null; lastFrameId = -1L; awaitingKeyFrame = true
     }
 
     fun dispose() = detachSurface()
