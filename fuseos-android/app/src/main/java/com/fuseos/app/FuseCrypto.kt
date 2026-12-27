@@ -38,9 +38,13 @@ object FuseProtocol {
     const val LANE_BULK = 3
     const val LANE_PATH = 4
     const val LANE_ACK = 5
+    const val LANE_BULK_TCP = 6
+    const val LANE_MEDIA_TCP = 7
 
     const val TRANSPORT_BLE = 0
     const val TRANSPORT_UDP_WFD = 2
+    const val TRANSPORT_TCP_DATA = 3
+    const val TRANSPORT_TCP_VIDEO = 4
 
     const val BLE_KIND_HANDSHAKE: Byte = 0x01
     const val BLE_KIND_FRAME: Byte = 0x02
@@ -51,6 +55,8 @@ object FuseProtocol {
     const val SEQ_MASK = Long.MAX_VALUE
 
     const val UDP_DATA_PORT = 45557
+    const val TCP_DATA_PORT = 45558
+    const val TCP_VIDEO_PORT = 45559
     const val UDP_MTU_PAYLOAD = 1380
 
     val NON_DFS_5GHZ_FREQS = listOf(5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805)
