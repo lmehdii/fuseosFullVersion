@@ -64,13 +64,27 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
-    private val hasFineLoc = mutableStateOf(false)
+    private val hasP2pPerms = mutableStateOf(false)
 
     private fun refreshPermState() {
-        hasFineLoc.value = ContextCompat.checkSelfPermission(
+        val fine = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
+        val nearby = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else true
+        hasP2pPerms.value = fine && nearby
+    }
+
+    private fun hasBtPermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else true
     }
 
     override fun onResume() {
@@ -85,7 +99,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by FuseRuntime.state.collectAsState()
-            val fineGranted by hasFineLoc
+            val p2pGranted by hasP2pPerms
             val reqList = remember {
                 buildList {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -103,7 +117,7 @@ class MainActivity : ComponentActivity() {
             }
             val perms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                 refreshPermState()
-                FuseCoreService.start(this)
+                if (hasBtPermissions()) FuseCoreService.start(this)
             }
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                 if (uri != null) FuseRuntime.serviceRef?.sendFileDelta(uri)
@@ -123,13 +137,13 @@ class MainActivity : ComponentActivity() {
             ) {
                 FuseV3Screen(
                     state = state,
-                    fineLocationGranted = fineGranted,
-                    onRequestLocation = {
+                    p2pPermsGranted = p2pGranted,
+                    onRequestPerms = {
                         if (shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
                             perms.launch(reqList)
                         } else {
                             perms.launch(reqList)
-                            if (!hasFineLoc.value) {
+                            if (!hasP2pPerms.value) {
                                 startActivity(
                                     Intent(
                                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -140,7 +154,9 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onToggleService = {
-                        if (state.serviceRunning) FuseCoreService.stop(this) else FuseCoreService.start(this)
+                        if (state.serviceRunning) FuseCoreService.stop(this)
+                        else if (hasBtPermissions()) FuseCoreService.start(this)
+                        else perms.launch(reqList)
                     },
                     onApprovePair = { FuseRuntime.serviceRef?.approvePair() },
                     onUnpair = { FuseRuntime.serviceRef?.unpair() },
@@ -162,8 +178,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun FuseV3Screen(
     state: FuseUiState,
-    fineLocationGranted: Boolean,
-    onRequestLocation: () -> Unit,
+    p2pPermsGranted: Boolean,
+    onRequestPerms: () -> Unit,
     onToggleService: () -> Unit,
     onApprovePair: () -> Unit,
     onUnpair: () -> Unit,
@@ -191,7 +207,7 @@ private fun FuseV3Screen(
         if (!fullscreen) {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("FuseOS v3", fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+                    Text("FuseOS v4", fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
                     Text(state.statusText, fontSize = 11.sp, color = Color(0xFF94A3B8))
                 }
                 Surface(
@@ -207,14 +223,14 @@ private fun FuseV3Screen(
                 }
             }
 
-            if (!fineLocationGranted) {
+            if (!p2pPermsGranted) {
                 Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFF451A03), border = BorderStroke(1.dp, Color(0xFFF59E0B))) {
                     Row(Modifier.fillMaxWidth().padding(10.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                         Text(
-                            "Grant Location permission for Wi-Fi Direct P2P discovery",
+                            "Grant Location + Nearby Wi-Fi permission for Wi-Fi Direct P2P",
                             fontSize = 11.sp, color = Color(0xFFFDE68A), modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = onRequestLocation) {
+                        TextButton(onClick = onRequestPerms) {
                             Text("Grant", color = Color(0xFFFBBF24), fontWeight = FontWeight.Bold)
                         }
                     }
@@ -321,7 +337,7 @@ private fun FuseV3Screen(
                 }
                 if (state.wfdLive) {
                     OutlinedButton(onClick = onReleaseWfd, modifier = Modifier.weight(1f)) {
-                        Text("Drop 5GHz WFD", color = Color(0xFFFBBF24))
+                        Text("Drop WFD", color = Color(0xFFFBBF24))
                     }
                 }
             }
