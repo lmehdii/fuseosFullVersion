@@ -623,21 +623,3 @@ internal static class Program
 {
     static async Task Main() => await new FuseWindowsApp().RunAsync();
 }
-
-Part 3 — Run Commands & One-Time RTL8821CE Tuning
-
-1.  Android (fuseos-android/): Push to GitHub → grab FuseOS-v3-debug-apk from
-    Actions (or Run in Android Studio). Drag the FuseOS tile into your Control
-    Center next to Wi-Fi/Bluetooth. Leave Mobile Hotspot OFF.
-2.  Windows (fuseos-win/): Requires .NET 8 SDK (and ffmpeg on PATH for hardware
-    h264_mf screen streaming):
-    cd fuseos-win
-    dotnet run
-3.  Recommended 1-time RTL8821CE driver fix (prevents sleep drops): Device
-    Manager → Network adapters → Realtek RTL8821CE 802.11ac PCIe Adapter → Power
-    Management → uncheck "Allow the computer to turn off this device to save
-    power".
-4.  First run: Open both → verify 6-digit SAS → tap Approve on phone + type yes
-    on PC → type wfd → both devices stay on their existing Wi-Fi/internet while
-    FuseOS binds a private non-DFS 5 GHz UDP+FEC virtual link and sleeps BLE
-    advertising to eliminate antenna contention.
