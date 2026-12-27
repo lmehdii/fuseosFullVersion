@@ -14,6 +14,7 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
     private var currentSurface: Surface? = null
     private var currentMime = "video/avc"
     private var lastFrameId = -1L
+    @Volatile private var lastIdrReqMs = 0L
 
     private class Reasm(val id: Long, val flags: Int, val total: Int) {
         val parts = arrayOfNulls<ByteArray>(total)
@@ -27,11 +28,20 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
     @Volatile var videoHeight = 720
         private set
 
+    private fun requestIdrThrottled() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastIdrReqMs >= 500L) {
+            lastIdrReqMs = now
+            onRequestIdr()
+        }
+    }
+
     fun attachSurface(surface: Surface) {
         synchronized(lock) {
             currentSurface = surface
             initCodecLocked(currentMime, videoWidth, videoHeight, surface)
         }
+        requestIdrThrottled()
     }
 
     fun detachSurface() {
@@ -70,7 +80,7 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
         val complete: Pair<Int, ByteArray>? = synchronized(lock) {
             var cur = active
             if (cur == null || fid > cur.id) {
-                if (cur != null && cur.got < cur.total) onRequestIdr()
+                if (cur != null && cur.got < cur.total) requestIdrThrottled()
                 cur = Reasm(fid, flags, total)
                 active = cur
             } else if (fid < cur.id) return@synchronized null
@@ -80,7 +90,7 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
                 var pos = 0
                 for (part in cur.parts) if (part != null) { System.arraycopy(part, 0, merged, pos, part.size); pos += part.size }
                 active = null
-                if (lastFrameId >= 0 && fid > lastFrameId + 1 && (cur.flags and 0x05) == 0) onRequestIdr()
+                if (lastFrameId >= 0 && fid > lastFrameId + 1 && (cur.flags and 0x05) == 0) requestIdrThrottled()
                 lastFrameId = fid
                 cur.flags to merged
             } else null
@@ -120,7 +130,7 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
                         else -> break
                     }
                 }
-            }.onFailure { onRequestIdr() }
+            }.onFailure { requestIdrThrottled() }
         }
     }
 
