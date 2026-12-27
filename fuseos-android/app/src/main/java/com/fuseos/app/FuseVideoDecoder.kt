@@ -54,6 +54,7 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
@@ -78,6 +79,7 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
         val body = p.copyOfRange(11, p.size)
 
         val complete: Pair<Int, ByteArray>? = synchronized(lock) {
+            if (lastFrameId >= 0 && fid <= lastFrameId) return@synchronized null
             var cur = active
             if (cur == null || fid > cur.id) {
                 if (cur != null && cur.got < cur.total) requestIdrThrottled()
@@ -110,6 +112,10 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
                 val inIdx = dec.dequeueInputBuffer(8_000L)
                 if (inIdx >= 0) {
                     val buf = dec.getInputBuffer(inIdx) ?: return@runCatching
+                    if (annexB.size > buf.capacity()) {
+                        requestIdrThrottled()
+                        return@runCatching
+                    }
                     buf.clear()
                     buf.put(annexB)
                     var cFlags = 0
