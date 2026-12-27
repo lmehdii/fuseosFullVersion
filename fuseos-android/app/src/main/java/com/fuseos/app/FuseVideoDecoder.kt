@@ -8,7 +8,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
 
-class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
+class FuseVideoDecoder(
+    private val onRequestIdr: () -> Unit,
+    private val onError: (String) -> Unit = {}
+) {
     private val lock = Any()
     private var codec: MediaCodec? = null
     private var currentSurface: Surface? = null
@@ -23,14 +26,22 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
     private var active: Reasm? = null
 
     val decodedFrames = AtomicInteger(0)
+    val rxPackets = AtomicInteger(0)
     @Volatile var videoWidth = 1280
         private set
     @Volatile var videoHeight = 720
         private set
+    @Volatile var lastError = ""
+        private set
+
+    private fun reportError(msg: String) {
+        lastError = msg
+        onError(msg)
+    }
 
     private fun requestIdrThrottled() {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastIdrReqMs >= 500L) {
+        if (now - lastIdrReqMs >= 2000L) {
             lastIdrReqMs = now
             onRequestIdr()
         }
@@ -50,10 +61,10 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
 
     private fun initCodecLocked(mime: String, w: Int, h: Int, surface: Surface) {
         releaseLocked()
-        runCatching {
+        val lowLatencyOk = runCatching {
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, 60)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -64,11 +75,29 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
             dec.start()
             codec = dec
             currentMime = mime
+            lastError = ""
+        }.isSuccess
+
+        if (!lowLatencyOk) {
+            runCatching {
+                val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
+                }
+                val dec = MediaCodec.createDecoderByType(mime)
+                dec.configure(fmt, surface, null, 0)
+                dec.start()
+                codec = dec
+                currentMime = mime
+                lastError = ""
+            }.onFailure { err ->
+                reportError("MediaCodec init failed: ${err.message}")
+            }
         }
     }
 
     fun feedLane2Packet(p: ByteArray) {
         if (p.size < 11) return
+        rxPackets.incrementAndGet()
         val bb = ByteBuffer.wrap(p).order(ByteOrder.BIG_ENDIAN)
         val fid = bb.int.toLong() and 0xFFFFFFFFL
         val flags = bb.get().toInt() and 0xFF
@@ -105,7 +134,10 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
         val isConfig = (flags and 0x04) != 0
         val isKey = (flags and 0x01) != 0
         synchronized(lock) {
-            val surface = currentSurface ?: return
+            val surface = currentSurface ?: run {
+                reportError("Video surface not attached")
+                return
+            }
             if (codec == null || mime != currentMime) initCodecLocked(mime, videoWidth, videoHeight, surface)
             val dec = codec ?: return
             runCatching {
@@ -113,13 +145,14 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
                 if (inIdx >= 0) {
                     val buf = dec.getInputBuffer(inIdx) ?: return@runCatching
                     if (annexB.size > buf.capacity()) {
+                        reportError("AU too big (${annexB.size} > ${buf.capacity()})")
                         requestIdrThrottled()
                         return@runCatching
                     }
                     buf.clear()
                     buf.put(annexB)
                     var cFlags = 0
-                    if (isConfig) cFlags = cFlags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    if (isConfig && !isKey) cFlags = cFlags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
                     if (isKey) cFlags = cFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
                     dec.queueInputBuffer(inIdx, 0, annexB.size, System.nanoTime() / 1_000L, cFlags)
                 }
@@ -136,7 +169,10 @@ class FuseVideoDecoder(private val onRequestIdr: () -> Unit) {
                         else -> break
                     }
                 }
-            }.onFailure { requestIdrThrottled() }
+            }.onFailure { err ->
+                reportError("Decode err: ${err.message}")
+                requestIdrThrottled()
+            }
         }
     }
 
